@@ -1,0 +1,54 @@
+# Each LLM task, and what fulfils it now. Changing a section changes what the next pass writes; nothing built is touched.
+#
+# The tools ask for a task type — llm("narrator") — and never name a model or an endpoint. Each section
+# binds one task type to the model, endpoint, prompt file (beside this file) and settings that fulfil it
+# now. A setup's fingerprint hashes model, mode, temperature, prompt and view (and the section's other
+# settings, when it has any: an embedding's width and normalize); it is the key of the
+# `narrative_run` row that records how a beat or tile was made (its `role` column = the task type).
+# `max_tokens` is optional: without it the mode's own ceiling applies. DT_LLM_ROLES points the tools at
+# another copy of this file (the tests do).
+#
+# What fulfils a task type now — its model, address and key name — is the store's setting `models.<task_type>`
+# (packaging stage 1), one key per section of this file. The `model` and `endpoint` lines below are what a store
+# that ran before its settings existed carries over once at its first start, and what binds a process with no
+# Datalake Service (a test, a tool run by hand); with the store's settings, an unset task type is "not
+# connected" and these lines are never used in its place. Prompts, modes, temperatures, views, token ceilings and
+# rank overrides stay here.
+
+[narrator]                      # narrates one exchange into a beat
+model = "deepseek-v4.1-flash:cloud"
+endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+prompt = "prompts/narrator.md"
+mode = "lowthink"
+temperature = 0.0
+view = "signal"
+
+[summarizer]                    # writes a tile over a span of beats or tiles
+model = "deepseek-v4.1-flash:cloud"
+endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+prompt = "prompts/summarizer.md"
+mode = "lowthink"
+temperature = 0.2
+
+[summarizer.rank.4]             # the terse length setting for rank-4 tiles
+prompt = "prompts/summarizer-rank-4.md"
+
+[titler]                        # writes a session's title and sentence
+model = "deepseek-v4.1-flash:cloud"
+endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+prompt = "prompts/titler.md"
+mode = "lowthink"
+temperature = 0.0
+max_tokens = 400
+
+[embedder]                      # turns a node's text (and, later, its image) into a vector: the map's column of this name
+kind = "embedding"
+model = "Qwen/Qwen3-VL-Embedding-2B"
+endpoint = "http://127.0.0.1:8706/v1/embeddings"
+width = 2048                    # the column's width, fixed for the life of this task type
+normalize = false
+
+[node_miner]                    # reads things and links out of beats and tiles (the reader's GLiNER2): the local
+kind = "extraction"             # model below, loaded on this machine, while `models.node_miner` is unset; set to a
+model = "fastino/gliner2.5-base-v1"  # `gliner2-api` model service, the reader calls it through GLiNER2's API client
+cpu_threads = 4                 # the local model on the processor (when the GPU has no room for it) uses this many

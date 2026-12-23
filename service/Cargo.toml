@@ -1,0 +1,58 @@
+[package]
+name = "service"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pioneer Engine: the Rust service that owns the store and serves the GUI."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "service"
+path = "src/main.rs"
+
+[dependencies]
+# The express library and the one door to the store, both inputs in this folder.
+dofm = { path = "../dofm" }
+store = { path = "../store" }
+
+# HTTP + static files.
+axum = "=0.7.9"
+tokio = { version = "=1.53.1", features = ["full"] }
+# The live stream: /events is Server-Sent Events over the queue's broadcast, so a dashboard is
+# told what moved instead of asking every second. `futures` is already here for the Stream trait.
+async-stream = "=0.3.6"
+tower-http = { version = "=0.6.11", features = ["fs"] }
+
+# JSON.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+
+# The embedder client: one POST.
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "charset", "http2", "system-proxy", "rustls-tls-native-roots"] }   # rustls, as lance's own reqwest: no system OpenSSL in the program
+# a model service's address parsed as a URL, every numeric form of an address normalised (the address guard)
+url = "=2.5.8"
+
+# Hashing, for the cursor's running hash.
+sha2 = "=0.11.0"
+hex = "=0.4.3"
+
+# stages.toml.
+toml = "=0.9.12"
+
+# ISO-8601 UTC clocks on jobs, requests and logs.
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+
+# Killing a stage's process group on a timeout.
+libc = "=0.2.189"
+
+# The store's typed reads carry serde_json rows through to the api.
+futures = "=0.3.34"
+# the Hot Buffer and the map's nearest points handed to the tools as Arrow
+arrow-ipc = "=58.4.0"
+arrow-array = "=58.4.0"
+arrow-schema = "=58.4.0"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

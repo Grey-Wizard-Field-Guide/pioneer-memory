@@ -1,0 +1,87 @@
+# The store's settings list: every key the Datalake Service's settings calls take, with its type, range or
+# choices, and default. This file ships
+# with the service. The values a person sets live in the store's state folder (`settings.json`), never here.
+#
+# Two kinds of key:
+#
+#   models.<task_type>  one per task type the release's roles file (inputs/tools/llm-roles.toml) defines: an
+#                       open list, so a new task type in that file adds its key with no change here or in code.
+#                       The value is a model service: { protocol, url, model, key_env }. For an embedding task
+#                       type (`kind = "embedding"` in the roles file) the vector width is the task type's, read
+#                       from the roles file; a write may repeat it but never change it (a different width is a
+#                       new task type). `key_env` is the NAME of the key in ~/.pioneer/secrets ("" = no key);
+#                       a key's value is never accepted or stored.
+#
+#   store.*             the Datalake Service's own settings, listed below.
+
+# The list's version, in every answer. Adding a key raises it; a key's type or meaning never changes.
+list = 1
+
+[models]
+# How a call is made.
+protocols = ["chat", "embeddings", "gliner2-api"]
+
+# The release's suggested model service per task type, one table each:
+#
+# `billed = false` (a local model): the suggestion is the setting's default and the task connects at once.
+# `billed = true`: the default stays unset ("not connected"); the suggestion is shown, and the task runs only
+# once the person turns it on (Settings › Model services writes it as the value). A task type with no
+# suggestion is unset ("not connected"): the embedder and the Node Miner have none.
+[models.suggestions.narrator]
+protocol = "chat"
+url = "http://127.0.0.1:11434/v1/chat/completions"
+model = "deepseek-v4.1-flash:cloud"
+key_env = ""
+billed = true
+
+[models.suggestions.summarizer]
+protocol = "chat"
+url = "http://127.0.0.1:11434/v1/chat/completions"
+model = "deepseek-v4.1-flash:cloud"
+key_env = ""
+billed = true
+
+[models.suggestions.titler]
+protocol = "chat"
+url = "http://127.0.0.1:11434/v1/chat/completions"
+model = "deepseek-v4.1-flash:cloud"
+key_env = ""
+billed = true
+
+# --- store.* ----------------------------------------------------------------------------------------------
+# type = "integer": a whole number within min/max (either may be absent); `also` lists words accepted beside
+# a number; `nullable = true` accepts null. A key with no `default` line defaults to null.
+
+[store."store.model_call_cap"]
+type = "integer"
+min = 1
+default = 500
+meaning = "model calls one job may make (per job: each narrate, title or read job starts with its own count)"
+
+[store."store.search_call_cap"]
+type = "integer"
+min = 1
+nullable = true
+# no default line: the default is null (TOML has no null)
+meaning = "embedding calls the Datalake Service may make for search questions in one clock hour; null: no cap. The count resets at the start of every hour (local time)."
+
+[store."store.nightly_poke_max"]
+type = "integer"
+min = 0
+default = 3
+meaning = "sessions the nightly catch-up may send to a model (billed calls at night); 0: none"
+
+[store."store.pass.every"]
+type = "integer"
+min = 1
+also = ["off"]
+default = 3600
+meaning = "seconds between the Datalake Service's maintenance passes; off: no timed pass"
+
+[store."store.pass.nightly_hour"]
+type = "integer"
+min = 0
+max = 23
+also = ["off"]
+default = 3
+meaning = "the local hour the night's pass runs; off: no night"

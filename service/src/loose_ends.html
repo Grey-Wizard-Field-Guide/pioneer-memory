@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pioneer Engine — Loose ends</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#161a21; --line:#262c36; --text:#d7dce4; --dim:#8a93a3;
+          --accent:#7aa2f7; --ok:#7dcfa0; --warn:#e0b860; --bad:#ef7a7a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 18px 24px 10px; border-bottom: 1px solid var(--line); display: flex; gap: 24px; align-items: baseline; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  h2 { font-size: 14px; margin: 22px 0 8px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+  main { padding: 0 24px 40px; }
+  .stat { color: var(--dim); }
+  .stat b { color: var(--text); font-weight: 600; }
+  .bar { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0 4px; }
+  input, select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font: inherit; }
+  input { min-width: 260px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--dim); cursor: pointer; user-select: none; white-space: nowrap; background: #131720; position: sticky; top: 0; }
+  th.on { color: var(--accent); }
+  th.on::after { content: attr(data-dir); margin-left: 4px; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: #1b2029; }
+  tr.pick { background: #1d2533; }
+  td.id { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.detail { color: var(--dim); max-width: 520px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); white-space: nowrap; }
+  .s-queued { color: var(--accent); border-color: #34466b; }
+  .s-held { color: var(--warn); border-color: #5c4d26; }
+  .s-not-clearing, .s-refused, .s-not-checked { color: var(--bad); border-color: #5f2f33; }
+  .s-found { color: var(--dim); }
+  .empty { color: var(--dim); padding: 14px 10px; }
+  .scroll { max-height: 46vh; overflow: auto; border-radius: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Loose ends</h1>
+  <span class="stat" id="rotation"></span>
+  <span class="stat" id="totals"></span>
+</header>
+<main>
+  <h2>Not cleared</h2>
+  <div class="scroll"><table id="open"></table></div>
+
+  <h2>Runs</h2>
+  <div class="scroll"><table id="runs"></table></div>
+
+  <h2>Findings</h2>
+  <div class="bar">
+    <input id="q" placeholder="Filter" autocomplete="off">
+    <select id="fkind"><option value="">Every kind</option></select>
+    <select id="fstate"><option value="">Every state</option></select>
+    <select id="frun"><option value="">Every run</option></select>
+  </div>
+  <div class="scroll"><table id="found"></table></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const when = (t) => t ? String(t).replace("T", " ").slice(0, 16) : "";
+const secs = (s) => s == null ? "" : s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(1)} h`;
+const pill = (s) => s ? `<span class="pill s-${esc(String(s).replace(/ /g, "-"))}">${esc(s)}</span>` : "";
+
+function table(el, cols, rows, sort, onSort, onRow) {
+  const head = "<thead><tr>" + cols.map((c, i) =>
+    `<th data-i="${i}" class="${sort.i === i ? "on" : ""}" data-dir="${sort.i === i ? (sort.up ? "▲" : "▼") : ""}">${c.h}</th>`).join("") + "</tr></thead>";
+  const sorted = rows.slice();
+  if (sort.i != null) {
+    const k = cols[sort.i].k;
+    sorted.sort((a, b) => { const x = k(a), y = k(b);
+      const r = typeof x === "number" && typeof y === "number" ? x - y : String(x ?? "").localeCompare(String(y ?? ""));
+      return sort.up ? r : -r; });
+  }
+  const body = sorted.length ? sorted.map((r, n) => `<tr data-n="${n}" class="${r._pick ? "pick" : ""}">` +
+    cols.map((c) => `<td class="${c.cls || ""}" title="${esc(c.k(r))}">${c.v ? c.v(r) : esc(c.k(r))}</td>`).join("") + "</tr>").join("")
+    : `<tr><td class="empty" colspan="${cols.length}">Nothing</td></tr>`;
+  el.innerHTML = head + "<tbody>" + body + "</tbody>";
+  el.querySelectorAll("th").forEach((th) => th.onclick = () => onSort(+th.dataset.i));
+  if (onRow) el.querySelectorAll("tbody tr[data-n]").forEach((tr) => tr.onclick = () => onRow(sorted[+tr.dataset.n]));
+}
+
+const S = { open: { i: 3, up: false }, runs: { i: 0, up: false }, found: { i: 0, up: false } };
+let D = { runs: [], open: {}, rotation: null };
+let F = [];
+
+const OPEN = [
+  { h: "Conversation", k: (r) => r.session, cls: "id" },
+  { h: "Kind", k: (r) => r.kind },
+  { h: "First found", k: (r) => r.first_found, v: (r) => esc(when(r.first_found)) },
+  { h: "Last found", k: (r) => r.last_found, v: (r) => esc(when(r.last_found)) },
+  { h: "Times", k: (r) => r.times, cls: "num" },
+  { h: "State", k: (r) => r.state, v: (r) => pill(r.state) },
+  { h: "Done", k: (r) => [r.action, r.job].filter(Boolean).join(" "), cls: "id" },
+  { h: "Why", k: (r) => r.reason, cls: "detail" },
+  { h: "Found", k: (r) => r.detail, cls: "detail" },
+];
+const RUNS = [
+  { h: "When", k: (r) => r.started, v: (r) => esc(when(r.started)) },
+  { h: "Run", k: (r) => r.kind },
+  { h: "Checked", k: (r) => r.checked ?? 0, cls: "num", v: (r) => esc(r.total ? `${r.checked} of ${r.total}` : r.checked) },
+  { h: "Took", k: (r) => r.seconds ?? 0, cls: "num", v: (r) => esc(secs(r.seconds)) },
+  { h: "Found", k: (r) => (r.findings || []).length, cls: "num" },
+  { h: "Grown beats", k: (r) => count(r, "grown beat"), cls: "num" },
+  { h: "Not narrated", k: (r) => count(r, "not narrated"), cls: "num" },
+  { h: "Never read", k: (r) => count(r, "never read"), cls: "num" },
+  { h: "Stale titles", k: (r) => count(r, "stale title"), cls: "num" },
+  { h: "Finished", k: (r) => r.finished || "", v: (r) => esc(r.finished ? when(r.finished) : (r.kind === "night" ? "going" : "")) },
+];
+const FOUND = [
+  { h: "Run", k: (r) => r._run, v: (r) => esc(when(r._started)) + " " + esc(r._kind) },
+  { h: "Conversation", k: (r) => r.session, cls: "id" },
+  { h: "Kind", k: (r) => r.kind },
+  { h: "Found", k: (r) => r.detail, cls: "detail" },
+  { h: "Done", k: (r) => [r.action, r.job].filter(Boolean).join(" "), cls: "id" },
+  { h: "State", k: (r) => r.state, v: (r) => pill(r.state) },
+  { h: "Why", k: (r) => r.reason, cls: "detail" },
+];
+const count = (r, kind) => (r.findings || []).filter((f) => f.kind === kind).length;
+
+function options(sel, values) {
+  const keep = sel.value;
+  sel.length = 1;
+  [...new Set(values.filter(Boolean))].sort().forEach((v) => sel.add(new Option(v.label || v, v.value || v)));
+  sel.value = keep;
+}
+
+function draw() {
+  const q = $("q").value.trim().toLowerCase(), k = $("fkind").value, st = $("fstate").value, run = $("frun").value;
+  const keep = (f) => (!k || f.kind === k) && (!st || f.state === st) && (!run || f._run === run) &&
+    (!q || [f.session, f.kind, f.detail, f.state, f.reason, f.action, f.job].join(" ").toLowerCase().includes(q));
+  const openRows = Object.values(D.open || {}).filter(keep);
+  table($("open"), OPEN, openRows, S.open, (i) => { flip(S.open, i); draw(); });
+  D.runs.forEach((r) => r._pick = r.id === run);
+  table($("runs"), RUNS, D.runs, S.runs, (i) => { flip(S.runs, i); draw(); },
+        (r) => { $("frun").value = $("frun").value === r.id ? "" : r.id; draw(); });
+  table($("found"), FOUND, F.filter(keep), S.found, (i) => { flip(S.found, i); draw(); });
+}
+const flip = (s, i) => { s.up = s.i === i ? !s.up : false; s.i = i; };
+
+async function load() {
+  D = await (await fetch("loose-ends/data")).json();
+  F = D.runs.flatMap((r) => (r.findings || []).map((f) => ({ ...f, _run: r.id, _started: r.started, _kind: r.kind })));
+  const o = Object.values(D.open || {});
+  options($("fkind"), [...F, ...o].map((f) => f.kind));
+  options($("fstate"), [...F, ...o].map((f) => f.state));
+  options($("frun"), D.runs.map((r) => ({ value: r.id, label: `${when(r.started)} ${r.kind}`, toString() { return this.value; } })));
+  const rot = D.rotation;
+  $("rotation").innerHTML = rot ? `Night rotation <b>${esc(rot.done)}</b> of <b>${esc(rot.total)}</b>, ${esc(secs(rot.seconds))}` +
+    (rot.finished ? `, finished ${esc(when(rot.finished))}` : ", going") : "No night rotation yet";
+  $("totals").innerHTML = `Not cleared <b>${o.length}</b> · held <b>${o.filter((e) => e.state === "held").length}</b>` +
+    ` · not clearing <b>${o.filter((e) => e.state === "not clearing").length}</b>`;
+  draw();
+}
+["q", "fkind", "fstate", "frun"].forEach((id) => $(id).addEventListener("input", draw));
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>

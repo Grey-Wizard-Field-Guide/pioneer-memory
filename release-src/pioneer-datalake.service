@@ -1,0 +1,30 @@
+# The Datalake Service (part of the Memory Service), as a release installs it: a user service.
+# Its program folder is ~/.pioneer/bin/datalake (the datalake-<version>-<arch>.tar.zst archive, unpacked there).
+# Everything it reads is ~/.pioneer/config (port, data folder, the "reachable" switch, SeaweedFS's ports, the
+# bucket) and ~/.pioneer/secrets (S3_DATALAKE_* or S3_ACCESS_KEY / S3_SECRET_KEY, each model service's key).
+[Unit]
+Description=Pioneer — the Datalake Service
+After=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.pioneer/bin/datalake
+EnvironmentFile=-%h/.pioneer/secrets
+# The release's own layout, not settings: the program folder, and the distillation jobs wait for the Memory
+# Builder Service rather than run here.
+Environment=SPIKE_DIR=%h/.pioneer/bin/datalake
+Environment=DT_DISTILL=service
+Environment=DT_FLAG_MEM_RESILIENCE=1
+Environment=DT_FLAG_S3_ASSETS=1
+Environment=MALLOC_ARENA_MAX=2
+# uv runs the stages' tools in the folder's locked environment (inputs/tools/.venv)
+Environment=PATH=%h/.pioneer/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.pioneer/bin/datalake/bin/datalake
+Restart=on-failure
+RestartSec=10
+# a pass may be writing; give it a moment to land
+TimeoutStopSec=120
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target

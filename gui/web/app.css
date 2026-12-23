@@ -1,0 +1,286 @@
+/* The palette of section 5.3. One hand-written file; no Tailwind, no build step.
+   Bold colour only where a state demands it: failed, silent, rejected. Everything else quiet. */
+:root {
+  color-scheme: dark;
+  --bg: hsl(216 28% 7%);
+  --card: hsl(215 22% 11%);
+  --text: hsl(210 17% 82%);
+  --muted: hsl(212 9% 58%);
+  --border: hsl(214 16% 20%);
+  --green: #9ece6a;
+  --orange: #ff9e64;
+  --red: #f7768e;
+  --blue: #7aa2f7;
+  --purple: #bb9af7;
+  --yellow: #e0af68;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; min-height: 100%;
+  background: var(--bg); color: var(--text);
+  font: 13px/1.5 var(--sans);
+}
+.mono { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--muted); }
+.bad { color: var(--red); }
+.warn { color: var(--orange); }
+.grow { flex: 1; }
+
+/* ---- the tab bar --------------------------------------------------------------------- */
+.tabs {
+  display: flex; gap: 2px; align-items: center;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  padding: 0 8px;
+  position: sticky; top: 0; z-index: 5;
+}
+.tab {
+  appearance: none; background: transparent; border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted); font: inherit;
+  padding: 10px 14px; cursor: pointer;
+}
+.tab:hover { color: var(--text); }
+.tab-active { color: var(--text); border-bottom-color: var(--blue); }
+.brand { color: var(--muted); padding-right: 6px; }
+
+/* ---- shells -------------------------------------------------------------------------- */
+/* The shell is a flex column so no rule has to know the tab bar's height. `.two`/`.three` used
+   `calc(100vh - 41px)`, and the bar renders at 42.5px, so the document overflowed by 1.5px and
+   carried a scrollbar of its own for ever. Measuring a sibling in a constant is the bug; letting
+   the layout do it is the fix. `main` keeps `overflow: auto` for the tabs that are a long page
+   rather than a fixed pane. */
+html, body { height: 100%; }
+#app { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+main { flex: 1; min-height: 0; overflow: auto; }
+.page { padding: 12px; }
+.page-full { padding: 0; }
+.pad { padding: 12px; }
+.pad-x { padding: 0 12px; }
+.grid {
+  display: grid;
+  grid-template-columns: minmax(360px, 1fr) minmax(320px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px 12px;
+  min-width: 0;
+}
+.card-wide { grid-column: 1 / -1; }
+.card h2 { font-size: 13px; font-weight: 600; margin: 0 0 2px; }
+.card-why { margin: 0 0 10px; font-size: 12px; }
+
+.two, .three {
+  display: grid;
+  gap: 0;
+  height: 100%;
+  min-height: 0;
+}
+.two { grid-template-columns: 280px minmax(0, 1fr); }
+.two-wide { grid-template-columns: minmax(0, 1fr) minmax(360px, 42%); }
+/* The right column holds a six-column edge table; at 1280 it needs about 480px to show
+   `central` and `when` without the pane scrolling sideways. */
+.three { grid-template-columns: 220px minmax(0, 1fr) minmax(500px, 40%); }
+.sessions, .middle, .right { overflow: auto; min-width: 0; }
+.sessions { border-right: 1px solid var(--border); }
+.right { border-left: 1px solid var(--border); padding: 12px; }
+.right table.edges { min-width: 0; width: 100%; table-layout: fixed; }
+.right { overflow-x: auto; }
+.right h3, .right h4 { font-size: 12px; font-weight: 600; margin: 12px 0 6px; }
+.right h3:first-child { margin-top: 0; }
+
+/* ---- the session list ----------------------------------------------------------------- */
+.search {
+  width: 100%; border: 0; border-bottom: 1px solid var(--border);
+  background: var(--card); color: var(--text); font: inherit;
+  padding: 9px 10px;
+}
+.search:focus { outline: none; border-bottom-color: var(--blue); }
+.count { margin: 6px 10px; font-size: 12px; }
+.session-list { list-style: none; margin: 0; padding: 0; }
+.session { padding: 7px 10px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.session:hover { background: hsl(215 22% 14%); }
+.session.active { background: hsl(215 22% 16%); box-shadow: inset 2px 0 0 var(--blue); }
+.session-title { line-height: 1.35; }
+.session-meta { font-size: 11px; margin-top: 2px; }
+
+/* ---- tables --------------------------------------------------------------------------- */
+table.rows { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.rows th {
+  text-align: left; font-weight: 500; color: var(--muted);
+  border-bottom: 1px solid var(--border); padding: 5px 6px; white-space: nowrap;
+}
+table.rows td { padding: 5px 6px; border-bottom: 1px solid hsl(214 16% 15%); vertical-align: top; }
+table.rows tr.row-off td { color: var(--muted); }
+table.rows tr.total td { font-weight: 600; border-bottom: 0; }
+.cell-failed { color: var(--red); font-weight: 600; }
+.detail { color: var(--muted); }
+.running-pid { display: block; color: var(--blue); }
+
+.state {
+  display: inline-block; padding: 0 6px; border-radius: 3px;
+  border: 1px solid var(--border); color: var(--muted); font-size: 11px;
+}
+.state-failed { color: var(--red); border-color: var(--red); font-weight: 600; }
+.state-running { color: var(--blue); border-color: var(--blue); }
+.state-done { color: var(--muted); }
+.state-paused { color: var(--yellow); border-color: var(--yellow); }
+.state-silent { color: var(--orange); border-color: var(--orange); font-weight: 600; }
+
+.controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+td.controls { flex-wrap: nowrap; }
+.controls label { display: flex; gap: 4px; align-items: center; color: var(--muted); }
+.btn {
+  appearance: none; background: transparent; color: var(--text);
+  border: 1px solid var(--border); border-radius: 3px;
+  font: inherit; font-size: 12px; padding: 2px 8px; cursor: pointer;
+}
+.btn:hover:not(:disabled) { border-color: var(--blue); color: var(--blue); }
+.btn:disabled { color: hsl(212 9% 38%); cursor: default; }
+.btn-go { border-color: var(--blue); color: var(--blue); }
+.btn-link { border: 0; padding: 2px 0; color: var(--text); }
+.note {
+  margin-bottom: 10px; padding: 6px 10px;
+  border: 1px solid var(--border); border-left: 2px solid var(--blue);
+  border-radius: 3px; color: var(--muted);
+}
+
+/* ---- the job log ---------------------------------------------------------------------- */
+.log { margin-top: 10px; border: 1px solid var(--border); border-radius: 4px; }
+.log-head {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 5px 8px; border-bottom: 1px solid var(--border);
+}
+.log-body {
+  margin: 0; padding: 8px; max-height: 320px; overflow: auto;
+  font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word;
+  color: var(--muted);
+}
+
+/* ---- the viewer ----------------------------------------------------------------------- */
+.picker {
+  display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; background: var(--bg); z-index: 2;
+}
+.pill {
+  appearance: none; background: transparent; color: var(--muted);
+  border: 1px solid var(--border); border-radius: 12px;
+  font: inherit; font-size: 12px; padding: 2px 10px; cursor: pointer;
+}
+.pill:hover { color: var(--text); }
+.pill-on { color: var(--text); border-color: var(--blue); }
+.subtabs { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+
+.blocks { padding: 8px 12px 24px; }
+.block, .msg, .hit {
+  border: 1px solid var(--border); border-radius: 4px;
+  padding: 8px 10px; margin-bottom: 8px; cursor: pointer;
+}
+.block:hover, .hit:hover { border-color: hsl(214 16% 30%); }
+.block-on { border-color: var(--blue); }
+.block-head, .msg-head, .hit-head { font-size: 11px; margin-bottom: 4px; }
+.block-text, .msg-text, .hit-text { white-space: pre-wrap; word-break: break-word; }
+.msg { cursor: default; }
+.msg-text { font-family: var(--mono); font-size: 11.5px; max-height: 260px; overflow: auto; }
+.kind { color: var(--purple); }
+/* A conversation that branches from another: its origin, and where it parts */
+.branch { display: flex; align-items: baseline; gap: 6px; margin: 2px 0 6px; font-size: 12px; }
+.branch-mark {
+  font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--purple); border: 1px solid hsl(267 40% 40%); border-radius: 3px; padding: 0 4px; margin-right: 2px;
+}
+.branch-point {
+  margin: 6px 0; padding: 4px 8px; font-size: 11px; color: var(--purple);
+  border-top: 1px dashed hsl(267 40% 45%); border-bottom: 1px dashed hsl(267 40% 45%);
+}
+
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
+.chip {
+  display: inline-flex; gap: 4px; align-items: baseline;
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 0 7px; font-size: 11px; color: var(--muted);
+}
+.chip-minted { border-color: var(--purple); color: var(--purple); }
+.chip-filter { color: var(--text); padding: 1px 4px 1px 8px; }
+.chip-x { background: transparent; border: 0; color: var(--muted); cursor: pointer; font: inherit; }
+.cat { color: hsl(212 9% 48%); margin-right: 4px; }
+.target { margin-right: 6px; }
+
+/* ---- edge rows ------------------------------------------------------------------------ */
+table.edges { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+table.edges th {
+  text-align: left; font-weight: 500; color: var(--muted);
+  border-bottom: 1px solid var(--border); padding: 4px 5px;
+}
+table.edges td { padding: 4px 5px; border-bottom: 1px solid hsl(214 16% 15%); vertical-align: middle; }
+/* Six columns in a narrow pane: the target takes the slack, the three values and the clock are
+   sized to their content so `central` and `when` are never pushed off the edge. */
+.right table.edges th:nth-child(1), .right table.edges td:nth-child(1) { width: 80px; }
+.right table.edges th:nth-child(3), .right table.edges td:nth-child(3),
+.right table.edges th:nth-child(4), .right table.edges td:nth-child(4),
+.right table.edges th:nth-child(5), .right table.edges td:nth-child(5) { width: 66px; }
+.right table.edges th:nth-child(6), .right table.edges td:nth-child(6) { width: 76px; }
+.right table.edges td { overflow-wrap: anywhere; }
+.rel { color: var(--blue); white-space: nowrap; }
+.meter { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+.meter-track { display: inline-block; width: 24px; height: 4px; background: hsl(214 16% 18%); border-radius: 2px; }
+.meter-fill { display: block; height: 4px; border-radius: 2px; }
+.bar-pos { background: hsl(212 9% 48%); }
+.bar-neg { background: var(--orange); }
+.meter-num { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.meter-none { color: var(--muted); }
+.relation-group { margin-bottom: 18px; }
+.relation-group h3 { font-size: 12px; font-weight: 600; margin: 0 0 6px; }
+
+/* ---- the inspector -------------------------------------------------------------------- */
+.filterbar, .whereline {
+  display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+}
+.sel {
+  background: var(--card); color: var(--text); font: inherit; font-size: 12px;
+  border: 1px solid var(--border); border-radius: 3px; padding: 2px 6px;
+}
+.sel:focus { outline: none; border-color: var(--blue); }
+.num { width: 74px; }
+.grow-input { flex: 1; min-width: 240px; }
+.where-input { flex: 1; min-width: 260px; }
+/* The table pane is the ONLY scroller in this column, and it is sized by the layout, not by a
+   number. Without a height the wrapper grew to fit every row, so its horizontal bar sat below the
+   fold and a wide table could not be scrolled sideways without first scrolling past it and losing
+   the header. Capping it with `calc(100vh - 210px)` fixed that and caused worse: the guessed offset
+   did not match the column, the new horizontal bar added its own 17px, and `.middle` and the
+   document each gained a scrollbar of their own — three down the right-hand edge.
+   The column is a flex box, the controls and pager take their natural height, the pane takes what
+   is left, and `min-height: 0` lets it shrink below its content so it scrolls instead of pushing.
+   Scoped with `:has` so the other tabs, which share `.middle`, keep scrolling as they did. */
+.middle:has(> .tablewrap) { display: flex; flex-direction: column; overflow: hidden; min-height: 0; }
+.tablewrap { overflow: auto; padding: 0 12px; flex: 1; min-height: 0; }
+.datatable th {
+  cursor: pointer; user-select: none;
+  position: sticky; top: 0; z-index: 1; background: var(--card);
+}
+.th-sorted { color: var(--text); }
+.sort-arrow { color: var(--blue); }
+.datatable .cell { max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pager { display: flex; gap: 6px; padding: 10px 12px 24px; }
+.views { padding: 10px; border-top: 1px solid var(--border); }
+.views h3 { font-size: 12px; font-weight: 600; margin: 0 0 6px; }
+.view-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+
+/* ---- express and search --------------------------------------------------------------- */
+.express-text, .open-text, .doc-text {
+  font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word;
+  background: var(--card); border: 1px solid var(--border); border-radius: 4px;
+  padding: 10px; max-height: 62vh; overflow: auto; margin: 0 0 8px;
+}
+.cover-line { margin: 2px 0; word-break: break-word; }
+.hits { padding: 8px 12px 24px; }
+.right-wide { padding: 12px; }

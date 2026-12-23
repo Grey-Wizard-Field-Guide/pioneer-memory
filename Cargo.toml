@@ -1,0 +1,25 @@
+# Standalone Cargo workspace for the Memory Service crates (`service` and `gui`).
+#
+#   cargo build --release --locked -p service --bin service
+[workspace]
+resolver = "2"
+members = ["service", "gui"]
+# `dashboard` is deliberately NOT a member: it is built by `dx`, which wants its own target dir and
+# its own resolver behaviour, and putting it here makes every `cargo build` drag in the
+# wasm toolchain. It sits beside them and is built with `dx serve` / `dx build`.
+exclude = ["dashboard"]
+
+# `dofm` and `store` are path dependencies of `service` located in this workspace.
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# dioxus-web opens a websocket to /_dioxus for hot reload whenever it is built with debug
+# assertions on. Nothing serves that path here, so the page retried it forever and every retry
+# was a 404 in the service's request log. The GUI is still a debug build; only this one
+# dependency loses its assertions.
+[profile.dev.package.dioxus-web]
+debug-assertions = false

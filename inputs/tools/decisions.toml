@@ -1,0 +1,151 @@
+# decisions.toml — WHICH CONVERSATIONS THE MEMORY DISTILS, AND WHICH IT DOES NOT.
+#
+# Excluded agent transcripts must not be folded into the distillation denominator, or coverage
+# reports intentional exclusions as failures. A total taken over every row in the store cannot
+# distinguish an excluded session from an unprocessed one.
+#
+# Every session lands in exactly one class, FIRST MATCH WINS. Coverage is computed against the
+# `distil` classes only — the stat matches the decision — and the other classes are still reported,
+# with `summary` beside them, because an unreported exclusion leaves the same hole the total did.
+#
+# **These classes are permanent shapes, not batches.** A class is a kind of thing this system will
+# keep receiving: a person talking, a machine running itself. A run of 46 sessions from one week in
+# September is not a class; it is those sessions, matching one. If a class cannot still be true in a
+# year, it does not belong in this file.
+#
+# `summary` is the one line the dashboard shows. `reason` is the argument, read here or through
+# `policy.py classes`. `verdict` is distil | exclude, or `undecided` for a new kind of session that
+# has not been classified yet — that one is counted on its own and never folded into the backlog. Nothing is
+# undecided by default, because the last class here has no `match` and catches what is left; a class only
+# becomes undecided when someone adds one above it and marks it so.
+#
+# match: a table, or a list of tables meaning ANY. Keys are `source`, `is_subagent`, `kind`, `entrypoint`,
+# `title_starts`, `messages_lt`, `messages_gte`, `turns_lt`, `replies_lt`; within one table every key
+# must hold. A key a row cannot answer never matches it (`policy.matches`).
+#
+# This file is the classifier of the capture rules: the
+# service asks it (`policy.py verdict`) before it enqueues or starts any narrate, summarize or read,
+# and the hourly cycle asks it before it narrates or reads. Only a `distil` class is processed.
+
+[[class]]
+name    = "agent-run"
+match   = [ { is_subagent = true },
+            { entrypoint = "sdk-py" }, { entrypoint = "sdk-cli" },
+            { kind = "sub-agent" }, { kind = "compaction" }, { kind = "side-question" }, { kind = "workflow" },
+            { kind = "spawned-thread" }, { kind = "sdk-run" } ]
+verdict = "exclude"
+decided = "2026-09-25; Agent SDK runs added 2026-10-03; the pioneer source clause removed 2026-10-18"
+summary = "The machine running itself. Its turns are a harness's, not a person's."
+reason  = """
+A subagent run is a task this machine gave itself: the turns are instructions and tool output, and the
+thinking in them is the agent's. Distilling them would fill the memory with the machine talking to
+itself and bury the conversations underneath — 4,190 against 1,419, three quarters of everything the
+space would hold. What an agent produced that was worth keeping reached the world as a file, a commit
+or a report, and those are what get read.
+
+`source = "pioneer"` is here for the same reason and not as a special case: those runs are driven by
+the spike harness, which writes every turn — the first one reads "Scripted run: no one answers
+questions in this conversation." They are agent runs whose `is_subagent` flag intake never set, so the
+flag alone does not catch them. Any future harness that writes its own turns belongs in this class
+too; if the flag gets fixed at intake, the source clause becomes redundant and can go.
+
+**The source clause was removed on 2026-10-18** (class comes from who is talking). The 46 `harness run` sessions in production were first labelled `kind = "sdk-run"` through the
+label door, so they stay here by their kind. Pioneer chat's capture now says what each harness piece is:
+a person's chat with a harness agent is a conversation, its explorer a sub-agent. The writer no longer
+decides the class.
+
+**Agent SDK runs** (`entrypoint` `sdk-py` or `sdk-cli` on a Claude Code session's rows) are here by a
+ruling of 2026-10-03: a program writes the opening and no person
+replies — 76 automated security reviews of Pioneer changes, 5 second passes on them, one spike builder.
+The 81 already narrated keep their beats and titles. The store does not record `entrypoint` yet, so a row without it cannot match these two tables; they take effect when the post carries it.
+
+Sub-agents of every kind are here through `is_subagent`: Claude Code task, compaction, side-question
+and workflow sub-agents, and Codex spawned threads.
+
+**Since 2026-10-10 the plugin says what each piece is** (`kind`, kept on `session_stats`): the six agent
+kinds above match here whatever else the row says, and an SDK run is caught by `kind = "sdk-run"`, which
+the post now carries (the `entrypoint` tables stay for a row that carries the marker itself)."""
+
+[[class]]
+name    = "side-file"
+match   = [ { kind = "side-file" } ]
+verdict = "exclude"
+decided = "2026-10-03; in this file 2026-10-04"
+summary = "A file kept beside a session — spilled tool output, a workflow file, session or project memory."
+reason  = """
+Ruled 2026-10-03: the files Claude Code keeps beside a
+transcript are stored raw, linked to their session, and not processed. They are not anyone talking; a
+spilled tool result is already in its session's transcript as the call it answered. Stored so nothing
+on disk is lost, never narrated, summarised, titled or read."""
+
+[[class]]
+name    = "superseded"
+match   = [ { kind = "superseded" } ]
+verdict = "exclude"
+decided = "2026-10-04"
+summary = "Rows a session no longer has on disk, kept aside when it was rewritten."
+reason  = """
+Raw is permanent. When a session on disk stops matching what the store
+holds — an edited prompt drops the branch it replaced — the service keeps the rows it would have cut as a
+session of their own, `<session>__superseded__<from>-<to>`, with the session as its parent. They were
+narrated, if at all, as part of their session; on their own they are kept, not processed."""
+
+[[class]]
+name    = "no-conversation"
+match   = [ { replies_lt = 1 }, { kind = "nothing-said" } ]
+verdict = "exclude"
+decided = "2026-09-25; no reply, 2026-10-03; the plugin's \"nothing said\", 2026-10-10"
+summary = "Nothing was said in it — commands, bookkeeping, or no completed turn."
+reason  = """
+74 sessions that contain no user or assistant turn at all: nothing but progress, result,
+file-history-snapshot, injected_context, last-prompt, queue-operation, permission-mode and mode rows.
+Claude Code writes these as it works and they arrive with a session id, so they land in
+`session_stats` looking like conversations. `messages` counts raw rows, so one of them reads as a
+1-message session and cannot be told from a real one-line question.
+
+**This is not the size floor that was ruled out.** A two-turn search is a conversation and is
+distilled — 154 of those went through today. This is the difference between a thin conversation and no
+conversation. Narrating one would spend a distiller call to produce an empty run, and leaving them in
+the denominator would park coverage at 95% forever with 74 sessions that can never move.
+
+`turns` is counted from `raw` on the fly. Intake should write it as a column on `session_stats`, and
+when it does, this class stops costing a scan.
+
+**Since 2026-10-03 the test is "no reply", not "no turn"** (commands only, or no
+completed turn, is nothing said: no `assistant` row, or no completed turn). A session where a
+line was typed and nothing ever answered holds no exchange; the earlier test, no user or assistant row
+at all, classed those as conversations and 32 of them were narrated. `replies` counts the session's
+`assistant` rows, so every session the old test caught is still caught.
+
+**Since 2026-10-10 the plugin's own label counts too** (`kind = "nothing-said"`): a Claude Code session
+with no assistant row, or a Codex session with no `task_complete`, as the plugin read it when it
+posted. A Codex session can carry replies and still have no completed turn, so `replies_lt` alone let them
+through: on 2026-10-10, 42 scripted Codex runs labelled "nothing said" were queued for narration."""
+
+[[class]]
+name    = "conversation"
+verdict = "distil"
+decided = "2026-09-25"
+summary = "A person talking — anywhere. Everything we can distil, we distil."
+reason  = """
+The person's own conversations, wherever they happened: claude-code, chatgpt, claude-web, codex. The
+rule, stated 2026-09-25: summaries are made of everything that can be distilled; anything less is a
+failure. This class is the denominator, and the only one coverage is measured against.
+
+**No size floor. Ruled 2026-09-25, and it is a ruling, not an omission.** One had been operating in the
+data without anyone choosing it — nothing under five messages had ever been distilled, and claude-code
+between ten and forty messages was distilled three times in 128. It was not written down: short
+conversations do no harm to keep, and a weak one simply yields little signal.
+
+And the short ones are not noise: at best they record a search for something, and that fills the
+knowledge space. A four-message chat is a question asked — what was being looked into,
+when, and what came back. That is knowledge about the search even when the answer was thin, and it is
+exactly the kind of thing the space is for holding.
+
+The mechanics agree. A thin session distils to a thin tile, and a thin tile simply is not retrieved —
+it costs a row and earns its keep or it does not, and nothing has to judge in advance which. A floor
+judges in advance and is wrong silently: it would have dropped 435 sessions under ten messages,
+including the short exchange that turns out to be where something was settled.
+
+So the denominator is every conversation, and the 679 short of it are work outstanding, not a
+threshold waiting to be written."""

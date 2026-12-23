@@ -1,0 +1,3 @@
+# release archives are built by scripts/release.sh, never committed; the README is
+release/*
+!release/README.md

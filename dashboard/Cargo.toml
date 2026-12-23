@@ -1,0 +1,25 @@
+# The store's health dashboard — Dioxus 0.7, built and served with `dx`.
+#
+# A separate crate from `gui/`, which is Dioxus 0.6.3 against a wasm-bindgen pin that no longer
+# matches the CLI on this machine (`run-dev.sh` skips building it for that reason). 0.7.10 is the
+# project's standard and `dx` is what drives it, so this is a new crate rather than a graft onto a
+# broken one.
+[package]
+name = "dashboard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+dioxus = { version = "0.7", features = ["web"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gloo-net = { version = "0.6", features = ["http", "eventsource"] }
+futures-util = "0.3"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Location"] }
+wasm-bindgen = "0.2"
+
+[features]
+default = ["web"]
+web = ["dioxus/web"]

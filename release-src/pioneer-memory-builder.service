@@ -1,0 +1,25 @@
+# The Memory Builder Service (part of the Memory Service), as a release installs it: a user service.
+# Its program folder is ~/.pioneer/bin/memory-builder (the memory-builder-<version>.tar.zst archive, unpacked
+# there, then `uv sync --frozen --project ~/.pioneer/bin/memory-builder/inputs/tools`). Everything it reads is
+# ~/.pioneer/config (the Datalake Service's address, its health port and "reachable" switch, its data folder,
+# SeaweedFS's ports, the bucket) and ~/.pioneer/secrets (S3_MEMORY_BUILDER_* or S3_ACCESS_KEY / S3_SECRET_KEY,
+# each model service's key). Its model services come from the Datalake Service's settings.
+[Unit]
+Description=Pioneer — the Memory Builder Service
+After=network-online.target pioneer-datalake.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.pioneer/bin/memory-builder/inputs/tools
+EnvironmentFile=-%h/.pioneer/secrets
+Environment=DT_FLAG_MEM_RESILIENCE=1
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=%h/.pioneer/bin/memory-builder/inputs/tools/.venv/bin/python distillation_service.py
+Restart=on-failure
+RestartSec=10
+# a job in hand goes back to the Datalake Service's queue when this stops; give a step a moment to land
+TimeoutStopSec=120
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target

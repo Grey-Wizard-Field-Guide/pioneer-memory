@@ -1,0 +1,18 @@
+[application]
+name = "dashboard"
+
+[web.app]
+title = "Pioneer Engine — store health"
+# Served by the service under /dashboard, not at the root. Without this the built index.html asks
+# for its wasm at /assets/… and gets the service's GUI fallback instead — a blank white page with
+# no error anywhere.
+base_path = "dashboard"
+
+[web.watcher]
+reload_html = true
+
+# The dashboard is served from the same origin as the service, so /store/health and /events resolve
+# without any cross-origin arrangement. In development `dx serve` proxies them to the local
+# Datalake Service (default port 8701); in the built form the service serves the files itself.
+[[web.proxy]]
+backend = "http://127.0.0.1:8701"

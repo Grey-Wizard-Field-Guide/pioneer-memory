@@ -1,0 +1,133 @@
+# Versions are pinned, not floated. `uv run --with <pkg>` resolves a FRESH environment every run and
+# consults neither the lock file nor any virtualenv, so an unpinned name means two distillations an
+# hour apart can quietly use different libraries with nothing recording which.
+#
+# lancedb 0.37.1 with pylance 10.0.0 is the pair lancedb TESTS against (its own tests extra pins
+# pylance==10.0.0). pylance 11.0.0 satisfies lancedb's declared floor of >=5.0.0b5 but is a combination
+# nobody exercises. Everything compaction needs works under 10.0.0 — the lance compactor, and
+# cleanup_old_versions taking error_if_tagged_old_versions — so the tested pair costs nothing. Note the
+# newest lancedb, 0.38.0, pins pylance 9.0.0rc1 for ITS tests, so upgrading moves the tested pairing backwards.
+# Every stage names its packages with an exact version.
+
+# stages.toml configures the stage commands beside run.sh. Every `cwd` is relative to this file's
+# folder, and the programs it names live under inputs/tools/. The service runs what this file says and
+# knows nothing else about the tools. Every command is an argv list run in that `cwd` with the service's
+# environment (including the S3_* values from .env). {…} are the job's placeholders. A stage with no
+# entry here has no tool, and nothing can be enqueued for it.
+
+# Distillation service: when connected, the store service sends the narrate, read, read_batch
+# and title jobs and the classifier's questions down `GET /work` to it instead of starting the commands below; the
+# commands stay as the way back (DT_DISTILL=programs) and as the one place each job's arguments are written —
+# the distillation service reads them from here. It runs one job at a time.
+
+# The classifier. Not a stage: before the queue
+# makes or starts a narrate, summarize, tile, objects, read or embed job for a session, it gives this
+# command the session's facts (its session_stats row, with turns and replies counted from raw) as one
+# line of JSON on stdin and reads one line back. Only a `distil` verdict is processed; an agent run or a
+# session where nothing was said is stored raw and nothing more. A classifier that cannot answer is a no.
+# `policy.py verdict` reads decisions.toml with the standard library only, so `--no-project` and no
+# `--with`: a Python start (about 60 ms), no package environment.
+# The store's pass (`service/src/pass.rs`): its distil step runs this, pointed at the service itself
+# (CYCLE_BASE, DT_STORE_SERVICE, STATE_DIR are set by the pass). Run only where the instance's pass distils
+# (DT_PASS_DISTIL; unset: on for a store set up from ~/.pioneer/config).
+[pass]
+cwd = "inputs/tools"
+distil = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0", "--with", "pyarrow==25.0.1",
+          "--with", "boto3==1.43.95", "--with", "tiktoken==0.13.0", "python", "cycle.py"]
+
+[classifier]
+cwd = "inputs/tools"
+command = ["uv", "run", "--offline", "--no-project", "python", "policy.py", "verdict"]
+timeout_s = 60
+
+[stages.intake]                 # the one in-process stage: the service's own write path, spool -> raw.
+source_kind = "session"         # No command: intake is not a process.
+parallelism = 1
+
+[stages.narrate]                # ONE Python pass narrates the beats, builds this run's tiles, embeds the tiles
+cwd = "inputs/tools"            # It names no model and no fingerprint: it asks for the `narrator` and the
+source_kind = "session"         # `summarizer` task types, bound in inputs/tools/llm-roles.toml. The queue
+                                # adds `--run <the session's newest run>` whenever the session has one.
+# pylance and pyarrow are pinned to match the tested versions, because table-bucket tables are opened
+# by their path with pylance (`store.PathDB`) and the Hot Buffer is written with it.
+command = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0", "--with", "pyarrow==25.0.1",
+           "--with", "tiktoken==0.13.0", "python", "dofm.py", "digest-run",
+           "{session}", "--concurrency", "16", "--top"]
+parallelism = 1
+# No timeout: a long session's first distillation takes hours, and a kill throws away its unsaved tiles.
+#
+# `--top` is the BATCH pace: the boundary tile of every rank is built over its partial span too, so
+# the top of the pyramid reaches the present instead of stopping at the last full span. It is remade
+# as that span fills — once per pass, which is once an hour. Without the flag only full spans are
+# built and a new exchange never remakes a tile; that is the realtime pace, for the live path when it
+# exists. The rule itself is unchanged: this only says which of the two paces this stage runs at.
+
+[stages.read]                   # the session reader: the run's new beats and tiles become nodes, are read
+cwd = "inputs/tools"            # against what the space already holds, and their edges are written.
+source_kind = "session"         # Enqueued by a done narrate, beside summarize; neither reads the other.
+# No thread cap here. Capping the maths libraries does not remove the work, it spreads it thinner:
+# fewer cores held for longer, and with passes running back to back the machine is busy either way.
+# The cost is the model load, 8.7 s for often a third of a second of reading, and the answer is to
+# stop paying it per session — not to throttle what it costs when it is paid.
+command = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0", "--with", "pyarrow==25.0.1",
+           "--with", "gliner2[local]==2.0.0", "--with", "torch==2.9.1", "--with", "transformers==4.57.1",
+           "--with", "protobuf==6.33.6", "--with", "sentencepiece==0.2.2",
+           "--with", "scikit-learn==1.8.0", "--with", "numpy==2.3.5",
+           "python", "reader.py", "session", "{session}"]
+parallelism = 1                 # the reader holds the GPU, and two at once would mint the same node twice
+# No timeout: a fixed timeout can kill a long sweep after writes have already landed, causing the queue
+# to mark completed work as failed. A pass applies at the end, so a kill throws the whole pass away.
+# A pass that runs long is a fault to diagnose, never a thing to cut off blind.
+# gliner2[local] carries torch and transformers, which the bare name does not; protobuf and sentencepiece
+# are what transformers needs for the tokenizer this model uses, and pylance is the index fold.
+
+[stages.title]                  # the title generator: title + one sentence from the new top tile -> session_summary
+cwd = "inputs/tools"            # enqueued by a narrate that wrote. Formerly `summarize` / summarize.py;
+source_kind = "session"         # a job pending under the old name runs as `title`.
+command = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0", "--with", "pyarrow==25.0.1",
+           "--with", "tiktoken==0.13.0", "python", "title_generator.py", "{session}"]
+parallelism = 2
+timeout_s = 600
+
+[stages.measure]                # bucket bytes per table; reads, changes nothing
+cwd = "inputs/tools"
+source_kind = "store"
+command = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "boto3==1.43.95", "python", "maintain.py",
+           "measure"]
+parallelism = 1
+timeout_s = 600
+
+[stages.restore_point]          # tag every table's current version under one name
+cwd = "inputs/tools"            # table-bucket tables are opened by their path with pylance (store.PathDB);
+source_kind = "store"           # without it the job fails with "No module named 'lance'"
+command = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0", "--with", "pyarrow==25.0.1",
+           "--with", "boto3==1.43.95", "python", "maintain.py", "tag", "{tag}"]
+parallelism = 1
+timeout_s = 600
+
+[stages.read_batch]             # the whole outstanding backlog in ONE process: GLiNER2 loaded once for
+cwd = "inputs/tools"            # the batch instead of once per session, the index folded once at the
+source_kind = "store"           # end. The list of runs is written by cycle.py before the job is queued.
+command = ["uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0", "--with", "pyarrow==25.0.1",
+           "--with", "gliner2[local]==2.0.0", "--with", "torch==2.9.1", "--with", "transformers==4.57.1",
+           "--with", "protobuf==6.33.6", "--with", "sentencepiece==0.2.2",
+           "--with", "scikit-learn==1.8.0", "--with", "numpy==2.3.5",
+           "python", "reader.py", "read-many", "{state_dir}/read_batch.txt"]
+parallelism = 1                 # the reader holds the GPU
+# No timeout, for the same reason the read stage has none: a batch applies per run, and a kill in the
+# middle throws away the run it was on. A batch that runs long is a fault to find, not a thing to cut off.
+
+# `optimize` and `prune` are not stages here. On a table bucket SeaweedFS's worker compacts,
+# folds the indexes and cleans old versions automatically; the service flushes the Hot Buffer on its
+# maintenance clock and triggers the worker when rows land. `collect` (orphan collection for an
+# old bucket) is a maintain.py command run manually during cleanup, not a stage.
+
+[stages.loose_ends]             # nightly loose-ends rotation — every conversation, one at a time, reading only
+cwd = "inputs/tools"            # what each needs (its user-turn boundaries, its live blocks, its record, its title). What
+source_kind = "store"           # it finds is queued as the usual jobs (narrate, title) or read in the next hourly read;
+                                # its findings are files under {state_dir}/loose_ends, shown at /loose-ends. Lowest CPU
+                                # and IO priority; no timeout: it resumes where it stopped (state/loose_ends/rotation.json).
+command = ["nice", "-n", "19", "ionice", "-c3", "uv", "run", "--with", "lancedb==0.37.1", "--with", "pylance==10.0.0",
+           "--with", "pyarrow==25.0.1", "--with", "tiktoken==0.13.0",
+           "python", "loose_ends.py", "night", "--state", "{state_dir}"]
+parallelism = 1

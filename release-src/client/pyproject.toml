@@ -1,0 +1,31 @@
+# The memory client's locked environment for a release (the release build copies this file, its uv.lock and
+# the client's source, src/dt, into memory-client-<version>.tar.zst). The client is `dt`: it reads Claude Code,
+# Codex, side files and the Gateway Service's spool into rows and sends what the store lacks to the Datalake
+# Service. The Gateway Service runs it for capture. The pins are the client's own.
+#
+# The client is installed into its environment as a package (`uv sync` builds it from src/ with hatchling), so the
+# environment's .venv/bin/dt is a script whose first line names that environment's Python. ~/.pioneer/bin/dt links to
+# it; the Gateway Service reads that first line to run its name call (give_name.py) with `python -I`.
+#
+# Python 3.13 or 3.14, as the Memory Builder's environment (`.python-version` beside this file says 3.14).
+[project]
+name = "memory-client"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "The memory client (dt), as a release ships it."
+requires-python = ">=3.13,<3.15"
+dependencies = [
+    "pydantic==2.13.5",
+    "httpx==0.28.1",
+    "mcp==2.2.0",
+]
+
+[project.scripts]
+dt = "dt.cli:main"
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dt"]

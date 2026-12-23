@@ -1,0 +1,38 @@
+{
+ "writer": "claude-code",
+ "session": "-home-user-project__11111111-2222-3333-4444-555555555555",
+ "source": "claude-code",
+ "title": "",
+ "project": "/home/user/project",
+ "created": "2026-01-15T10:00:00.000Z",
+ "is_subagent": false,
+ "cursor": {
+  "count": 11,
+  "hash": "64cfbc572db3662c8bb24dba022964c11850a8351678aec3785b954243e153d0"
+ },
+ "from": 11,
+ "messages": [
+  {
+   "seq": 11,
+   "role": "system",
+   "kind": "injected_context",
+   "text": "<local-command-caveat>Synthetic local command notice for unit tests.</local-command-caveat>",
+   "ts": "2026-01-15T10:05:00.000Z"
+  },
+  {
+   "seq": 12,
+   "role": "meta",
+   "kind": "command",
+   "text": "<command-name>/exit</command-name>\n<command-message>exit</command-message>",
+   "ts": "2026-01-15T10:05:00.100Z"
+  },
+  {
+   "seq": 13,
+   "role": "user",
+   "kind": "message",
+   "text": "<local-command-stdout>Goodbye!</local-command-stdout>",
+   "ts": "2026-01-15T10:05:00.200Z"
+  }
+ ],
+ "after": "0041acc246edea508484f9d10c7c06db5a3b0a80e68e564c24ed338faa307803"
+}

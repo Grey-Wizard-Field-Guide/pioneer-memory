@@ -1,0 +1,38 @@
+{
+ "writer": "claude-code",
+ "session": "-home-user-project__11111111-2222-3333-4444-555555555555",
+ "source": "claude-code",
+ "title": "",
+ "project": "/home/user/project",
+ "created": "2026-01-15T10:00:00.000Z",
+ "is_subagent": false,
+ "cursor": {
+  "count": 2,
+  "hash": "35bb135351a8bb355368bc9cc101b67c1082779bc6022882f817a87a5f078c45"
+ },
+ "from": 2,
+ "messages": [
+  {
+   "seq": 2,
+   "role": "user",
+   "kind": "message",
+   "text": "When a webcam streams media, are audio and video sent in one stream or two?",
+   "ts": "2026-01-15T10:01:00.000Z"
+  },
+  {
+   "seq": 3,
+   "role": "assistant",
+   "kind": "thinking",
+   "text": "This is a general technical question about audio and video capture streams. Answer clearly and concisely.",
+   "ts": "2026-01-15T10:01:02.000Z"
+  },
+  {
+   "seq": 4,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Short answer: they are captured as separate streams and only muxed together when encoded into a container such as MP4 or MKV. In WebRTC they also travel as separate RTP tracks.",
+   "ts": "2026-01-15T10:01:05.000Z"
+  }
+ ],
+ "after": "23320020b810007e5259e04f8df3847e4a3aecde9bf3ab4d8b86415834a263c8"
+}

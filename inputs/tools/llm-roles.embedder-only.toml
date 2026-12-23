@@ -1,0 +1,38 @@
+# The roles file a store runs with when nothing it does may reach a billed model or load a local one: the test store
+# (release-systemd/test.environment points DT_LLM_ROLES here). It is llm-roles.toml with every `model` and `endpoint`
+# line taken out except the embedder's (self-hosted, free): at its first start the store carries over only
+# `models.embedder`, so narration, tiles and titles are "not connected" and the Memory Builder holds those jobs
+# instead of calling a model, and the Node Miner names no local model, so reading jobs wait and GLiNER2 is never
+# loaded. Express (worked out in the Memory Builder from the blocks the store holds) and search (the embedder) work.
+# Prompts, modes and the rest stay as llm-roles.toml has them, so a fingerprint means the same thing in both files.
+
+[narrator]                      # narrates one exchange into a beat
+prompt = "prompts/narrator.md"
+mode = "lowthink"
+temperature = 0.0
+view = "signal"
+
+[summarizer]                    # writes a tile over a span of beats or tiles
+prompt = "prompts/summarizer.md"
+mode = "lowthink"
+temperature = 0.2
+
+[summarizer.rank.4]             # the terse length setting for rank-4 tiles
+prompt = "prompts/summarizer-rank-4.md"
+
+[titler]                        # writes a session's title and sentence
+prompt = "prompts/titler.md"
+mode = "lowthink"
+temperature = 0.0
+max_tokens = 400
+
+[embedder]                      # turns a node's text (and, later, its image) into a vector: the map's column of this name
+kind = "embedding"
+model = "Qwen/Qwen3-VL-Embedding-2B"
+endpoint = "http://127.0.0.1:8706/v1/embeddings"
+width = 2048                    # the column's width, fixed for the life of this task type
+normalize = false
+
+[node_miner]                    # reads things and links out of beats and tiles (the reader's GLiNER2): the local
+kind = "extraction"             # model below, loaded on this machine, while `models.node_miner` is unset; set to a
+cpu_threads = 4                 # the local model on the processor (when the GPU has no room for it) uses this many

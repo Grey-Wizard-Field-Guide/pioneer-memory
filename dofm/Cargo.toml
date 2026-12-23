@@ -1,0 +1,18 @@
+[package]
+name = "dofm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The DOFM read path: compose a cover, fetch its blocks, render the text."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+store = { path = "../store" }
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "macros"] }
+sha2 = "=0.11.0"
+hex = "=0.4.3"
+thiserror = "=2.0.20"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"

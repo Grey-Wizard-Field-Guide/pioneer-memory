@@ -1,0 +1,409 @@
+{
+ "writer": "claude-code",
+ "session": "-home-user-project__66666666-7777-8888-9999-aaaaaaaaaaaa__subagents__agent-0000000000000001",
+ "source": "claude-code",
+ "title": "",
+ "project": "/home/user/project",
+ "created": "2026-01-15T11:00:00.000Z",
+ "is_subagent": true,
+ "cursor": {
+  "count": 0,
+  "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ },
+ "from": 0,
+ "messages": [
+  {
+   "seq": 0,
+   "role": "user",
+   "kind": "message",
+   "text": "Summarize the benchmark results from the sample dataset.",
+   "ts": "2026-01-15T11:00:00.000Z"
+  },
+  {
+   "seq": 1,
+   "role": "system",
+   "kind": "injected_context",
+   "text": "Synthetic agent system context for unit testing.",
+   "ts": "2026-01-15T11:00:00.100Z"
+  },
+  {
+   "seq": 2,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_02.json\"}",
+   "ts": "2026-01-15T11:00:02.000Z"
+  },
+  {
+   "seq": 3,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 03: latency_ms=13",
+   "ts": "2026-01-15T11:00:03.000Z"
+  },
+  {
+   "seq": 4,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 04; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:04.000Z"
+  },
+  {
+   "seq": 5,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_05.json\"}",
+   "ts": "2026-01-15T11:00:05.000Z"
+  },
+  {
+   "seq": 6,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 06: latency_ms=16",
+   "ts": "2026-01-15T11:00:06.000Z"
+  },
+  {
+   "seq": 7,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 07; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:07.000Z"
+  },
+  {
+   "seq": 8,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_08.json\"}",
+   "ts": "2026-01-15T11:00:08.000Z"
+  },
+  {
+   "seq": 9,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 09: latency_ms=19",
+   "ts": "2026-01-15T11:00:09.000Z"
+  },
+  {
+   "seq": 10,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 10; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:10.000Z"
+  },
+  {
+   "seq": 11,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_11.json\"}",
+   "ts": "2026-01-15T11:00:11.000Z"
+  },
+  {
+   "seq": 12,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 12: latency_ms=22",
+   "ts": "2026-01-15T11:00:12.000Z"
+  },
+  {
+   "seq": 13,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 13; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:13.000Z"
+  },
+  {
+   "seq": 14,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_14.json\"}",
+   "ts": "2026-01-15T11:00:14.000Z"
+  },
+  {
+   "seq": 15,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 15: latency_ms=25",
+   "ts": "2026-01-15T11:00:15.000Z"
+  },
+  {
+   "seq": 16,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 16; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:16.000Z"
+  },
+  {
+   "seq": 17,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_17.json\"}",
+   "ts": "2026-01-15T11:00:17.000Z"
+  },
+  {
+   "seq": 18,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 18: latency_ms=28",
+   "ts": "2026-01-15T11:00:18.000Z"
+  },
+  {
+   "seq": 19,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 19; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:19.000Z"
+  },
+  {
+   "seq": 20,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_20.json\"}",
+   "ts": "2026-01-15T11:00:20.000Z"
+  },
+  {
+   "seq": 21,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 21: latency_ms=31",
+   "ts": "2026-01-15T11:00:21.000Z"
+  },
+  {
+   "seq": 22,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 22; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:22.000Z"
+  },
+  {
+   "seq": 23,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_23.json\"}",
+   "ts": "2026-01-15T11:00:23.000Z"
+  },
+  {
+   "seq": 24,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 24: latency_ms=34",
+   "ts": "2026-01-15T11:00:24.000Z"
+  },
+  {
+   "seq": 25,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 25; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:25.000Z"
+  },
+  {
+   "seq": 26,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_26.json\"}",
+   "ts": "2026-01-15T11:00:26.000Z"
+  },
+  {
+   "seq": 27,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 27: latency_ms=37",
+   "ts": "2026-01-15T11:00:27.000Z"
+  },
+  {
+   "seq": 28,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 28; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:28.000Z"
+  },
+  {
+   "seq": 29,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_29.json\"}",
+   "ts": "2026-01-15T11:00:29.000Z"
+  },
+  {
+   "seq": 30,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 30: latency_ms=40",
+   "ts": "2026-01-15T11:00:30.000Z"
+  },
+  {
+   "seq": 31,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 31; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:31.000Z"
+  },
+  {
+   "seq": 32,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_32.json\"}",
+   "ts": "2026-01-15T11:00:32.000Z"
+  },
+  {
+   "seq": 33,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 33: latency_ms=43",
+   "ts": "2026-01-15T11:00:33.000Z"
+  },
+  {
+   "seq": 34,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 34; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:34.000Z"
+  },
+  {
+   "seq": 35,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_35.json\"}",
+   "ts": "2026-01-15T11:00:35.000Z"
+  },
+  {
+   "seq": 36,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 36: latency_ms=46",
+   "ts": "2026-01-15T11:00:36.000Z"
+  },
+  {
+   "seq": 37,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 37; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:37.000Z"
+  },
+  {
+   "seq": 38,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_38.json\"}",
+   "ts": "2026-01-15T11:00:38.000Z"
+  },
+  {
+   "seq": 39,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 39: latency_ms=49",
+   "ts": "2026-01-15T11:00:39.000Z"
+  },
+  {
+   "seq": 40,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 40; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:40.000Z"
+  },
+  {
+   "seq": 41,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_41.json\"}",
+   "ts": "2026-01-15T11:00:41.000Z"
+  },
+  {
+   "seq": 42,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 42: latency_ms=52",
+   "ts": "2026-01-15T11:00:42.000Z"
+  },
+  {
+   "seq": 43,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 43; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:43.000Z"
+  },
+  {
+   "seq": 44,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_44.json\"}",
+   "ts": "2026-01-15T11:00:44.000Z"
+  },
+  {
+   "seq": 45,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 45: latency_ms=55",
+   "ts": "2026-01-15T11:00:45.000Z"
+  },
+  {
+   "seq": 46,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 46; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:46.000Z"
+  },
+  {
+   "seq": 47,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_47.json\"}",
+   "ts": "2026-01-15T11:00:47.000Z"
+  },
+  {
+   "seq": 48,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 48: latency_ms=58",
+   "ts": "2026-01-15T11:00:48.000Z"
+  },
+  {
+   "seq": 49,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 49; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:49.000Z"
+  },
+  {
+   "seq": 50,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_50.json\"}",
+   "ts": "2026-01-15T11:00:50.000Z"
+  },
+  {
+   "seq": 51,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 51: latency_ms=61",
+   "ts": "2026-01-15T11:00:51.000Z"
+  },
+  {
+   "seq": 52,
+   "role": "assistant",
+   "kind": "response",
+   "text": "Checked synthetic batch 52; values are within expected bounds.",
+   "ts": "2026-01-15T11:00:52.000Z"
+  },
+  {
+   "seq": 53,
+   "role": "assistant",
+   "kind": "tool_call",
+   "text": "read_file: {\"path\": \"/home/user/project/data/part_53.json\"}",
+   "ts": "2026-01-15T11:00:53.000Z"
+  },
+  {
+   "seq": 54,
+   "role": "tool",
+   "kind": "result",
+   "text": "Loaded synthetic record 54: latency_ms=64",
+   "ts": "2026-01-15T11:00:54.000Z"
+  },
+  {
+   "seq": 55,
+   "role": "assistant",
+   "kind": "response",
+   "text": "All 18 synthetic batches verified cleanly with zero anomalies.",
+   "ts": "2026-01-15T11:01:00.000Z"
+  }
+ ],
+ "after": "688059cc546517f1091c79a49d9274ae94e0f28afca6198eaf56fa180c1e103a"
+}

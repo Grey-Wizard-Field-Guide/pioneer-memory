@@ -1,0 +1,33 @@
+# The Memory Builder Service's locked environment for a release (scripts/release.sh copies this file and its
+# uv.lock into both archives, beside the tools in inputs/tools/). The pins are stages.toml's, less what only the
+# Node Miner's local model needs: no torch, no transformers, and no gliner2 package. gliner2 2.0.0's API client
+# imports torch (its api_client reaches gliner2/models/base.py), so the Node Miner's gliner2-api call is our own,
+# inputs/tools/node_miner_client.py, with the standard library only. The local Node Miner and local embedding ship
+# with the optional local-models add-on, never here.
+#
+# Each package is one the traced tools import (scripts/release-imports.py):
+#   lancedb, pylance (lance), pyarrow  the store and the Hot Buffer
+#   boto3                              maintain.py, where it lists the bucket
+#   tiktoken                           the token count (narrate._tok)
+#   scikit-learn, numpy                the reader's vocabulary and vectors
+#
+# Python 3.13 or 3.14 (`.python-version` beside this file says 3.14): tiktoken 0.13.0 has no 3.15 wheel, and a
+# machine whose newest Python is 3.15 would otherwise build it from source.
+[project]
+name = "memory-builder"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "The Memory Builder Service's Python tools, as a release ships them."
+requires-python = ">=3.13,<3.15"
+dependencies = [
+    "lancedb==0.37.1",
+    "pylance==10.0.0",
+    "pyarrow==25.0.1",
+    "boto3==1.43.95",
+    "tiktoken==0.13.0",
+    "scikit-learn==1.8.0",
+    "numpy==2.3.5",
+]
+
+[tool.uv]
+package = false

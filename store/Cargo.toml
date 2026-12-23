@@ -1,0 +1,42 @@
+[package]
+name = "store"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The one door to the LanceDB store on the S3 seam: configuration, the connection, typed reads and writes."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+lancedb = { version = "=0.37.1", features = ["aws"] }
+arrow-array = "=58.4.0"
+arrow-schema = "=58.4.0"
+arrow-json = "=58.4.0"
+futures = "=0.3.34"
+bytes = "=1.12.1"
+# S3-native assets storage: version already resolved by lancedb 0.37.1
+object_store = { version = "=0.13.2", features = ["aws"] }
+# Storage counter for the read log: version already resolved by lancedb 0.37.1
+lance-io = "=10.0.0"
+# Unindexed-row inspection for the vector map: version already resolved by lancedb 0.37.1
+lance = { version = "=10.0.0", default-features = false }
+thiserror = "=2.0.20"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+# Table-bucket catalog calls (declare_table)
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "charset", "http2", "system-proxy", "rustls-tls-native-roots"] }   # rustls, matching lance's reqwest: no system OpenSSL dependency
+# SigV4 signing for S3 assets startup CreateBucket-on-404 fallback (already in Cargo.lock)
+sha2 = "=0.10.9"
+# Stores configuration file parsing (read-only store picker)
+toml = "=0.9.12"
+# Pinned snapshot reads: register every home table at one version for SQL joins (matches lancedb's resolved version)
+datafusion = { version = "=54.1.0", default-features = false, features = ["sql"] }
+# Hot Buffer instance IDs (UUIDv7)
+uuid = { version = "=1.26.1", features = ["v7"] }
+# Task-local read-request scoping so each table is opened once per request
+tokio = { version = "=1.53.1", features = ["rt", "sync", "fs", "io-util"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+tokio = { version = "=1.53.1", features = ["macros", "rt-multi-thread"] }

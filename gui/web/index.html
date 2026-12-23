@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pioneer Engine — Memory</title>
+  <link rel="stylesheet" href="./app.css" />
+</head>
+<body>
+  <!-- Dioxus mounts here. -->
+  <div id="app"></div>
+
+  <script type="module">
+    // The wasm/js filenames never change and the static handler sends no cache
+    // headers, so a per-load version forces the current build every refresh.
+    const v = Date.now();
+    { const l = document.querySelector('link[rel="stylesheet"]'); if (l) l.href = './app.css?v=' + v; }
+    const { default: init } = await import('./gui.js?v=' + v);
+    init({ module_or_path: './gui_bg.wasm?v=' + v }).catch((err) => console.error('gui init failed:', err));
+  </script>
+</body>
+</html>

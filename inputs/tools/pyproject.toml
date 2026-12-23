@@ -1,0 +1,20 @@
+# The stage tools' own environment (section 4.8), so `uv run` inside this folder
+# resolves offline from the uv cache already on this machine — no index, no
+# download. The packages are the ones the tools import:
+#   lancedb  — store.py opens the store with it; schema.py uses lancedb.pydantic
+#              (which brings pyarrow and pydantic)
+#   boto3    — maintain.py, only where it lists the bucket
+# Everything else the tools use is the standard library.
+[project]
+name = "memory-tools"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "The stage tools the Datalake queue runs as subprocesses."
+requires-python = ">=3.13"
+dependencies = [
+    "lancedb",
+    "boto3",
+]
+
+[tool.uv]
+package = false

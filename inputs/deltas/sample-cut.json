@@ -1,0 +1,16 @@
+{
+ "writer": "claude-code",
+ "session": "-home-user-project__11111111-2222-3333-4444-555555555555",
+ "source": "claude-code",
+ "title": "",
+ "project": "/home/user/project",
+ "created": "2026-01-15T10:00:00.000Z",
+ "is_subagent": false,
+ "cursor": {
+  "count": 14,
+  "hash": "0041acc246edea508484f9d10c7c06db5a3b0a80e68e564c24ed338faa307803"
+ },
+ "from": 11,
+ "messages": [],
+ "after": "64cfbc572db3662c8bb24dba022964c11850a8351678aec3785b954243e153d0"
+}
