@@ -2,6 +2,8 @@
 
 Local persistent memory for [Pioneer Engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine): saves, summarizes, and searches your AI agent conversation history on your own Linux machine.
 
+<img src="https://pioneer-engine.com/manual/images/10-memory-viewer.png" alt="The Memory viewer: a long chat as layers of summaries, a budget slider, and the summary your agent would read" width="480">
+
 [Website](https://pioneer-engine.com) · [Manual](https://pioneer-engine.com/manual/) · [Latest Release](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/releases/latest) · [Install via pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine)
 
 ## Install
