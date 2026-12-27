@@ -295,6 +295,7 @@ pub async fn clock(app: Arc<App>, bootstrapped: bool) {
                     Err(e) => eprintln!("night :: ensure_indexes failed: {e}"),
                 }
             }
+            crate::backup::trigger_scheduled_backup(app.clone());
         }
 
         if pass_due(every.value, last.elapsed()) {
@@ -359,6 +360,7 @@ pub async fn run_cleanup(app: &Arc<App>, run_night: bool) -> (Value, Option<Stri
     if run_night {
         app.queue.night().await;
     }
+    crate::storage_health::spawn_refresh(app.clone(), true);
     steps.insert("night".into(), json!(run_night));
     steps.insert("seconds".into(), json!(t0.elapsed().as_secs()));
     let report = Value::Object(steps);
@@ -488,6 +490,23 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
     } else {
         steps.insert("flush".into(), json!("nothing distilled since the save"));
     }
+
+    // 4. If a customer model-switch re-embed job is still pending, drain it in chunked 8,192->flush cycles.
+    if app.cfg.mem_resilience && !crate::reembed::pending(&app.cfg.state_dir).is_empty() {
+        let drain = crate::vectorize::drain_reembed_live(app).await;
+        if drain.cycles > 0 {
+            println!(
+                "pass :: bulk re-embed drain: {} cycles, {} embedded, finished={}{}",
+                drain.cycles,
+                drain.total_embedded,
+                drain.finished,
+                drain.error.as_deref().map(|e| format!(" [error: {e}]")).unwrap_or_default()
+            );
+            steps.insert("reembed_drain".into(), json!(drain));
+        }
+    }
+
+    crate::storage_health::spawn_refresh(app.clone(), false);
     steps.insert("seconds".into(), json!(t0.elapsed().as_secs()));
     Value::Object(steps)
 }

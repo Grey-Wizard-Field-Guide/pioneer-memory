@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use tower_http::services::{ServeDir, ServeFile};
 
 pub mod api;
+pub mod backup;
 pub mod bootstrap;
 pub mod config;
 pub mod distill;
@@ -33,6 +34,7 @@ pub mod reembed;
 pub mod search;
 pub mod sessions;
 pub mod settings;
+pub mod storage_health;
 pub mod tree;
 pub mod vectorize;
 
@@ -124,6 +126,10 @@ pub struct App {
     pub settings_secret: String,
     /// Shared single-flight execution state and live health status for passes and cleanups.
     pub pass: Arc<pass::PassState>,
+    /// Product-native cached read-only storage health snapshot surfaced in `GET /health`.
+    pub storage_health: Arc<storage_health::StorageHealthCache>,
+    /// Non-blocking customer backup status cache and single-flight execution state.
+    pub backup: Arc<backup::BackupState>,
     /// Broadcasts `true` when shutdown begins so long-lived SSE streams close immediately.
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -527,6 +533,9 @@ pub async fn flush(app: Arc<App>, session: String) -> Result<String, String> {
         // An intake job with no session is the hourly pass's save: everything waiting, in batches.
         return save_all(app).await;
     }
+    let Some(_save_lock) = app.backup.try_acquire_save_lock() else {
+        return Ok(format!("backup running; kept spooled {session} for the next save"));
+    };
     let Some(spool) = app.intake.take_spool(&session) else {
         return Ok(format!("nothing spooled for {session}"));
     };
@@ -630,6 +639,9 @@ pub async fn save_assets(app: &App, store: &store::Store) -> Result<String, Stri
 /// aside. The job fails, with every failed session named, when any session failed.
 pub async fn save_all(app: Arc<App>) -> Result<String, String> {
     let Some(store) = &app.store else { return Err("no store open".into()) };
+    let Some(_save_lock) = app.backup.try_acquire_save_lock() else {
+        return Ok("backup running; kept waiting assets and spools for the next save".into());
+    };
     // Write every asset posted since the last save in one write, before the messages that name them.
     let assets = save_assets(&app, store).await?;
     let names = app.intake.spooled_sessions();
@@ -1261,6 +1273,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/maintain", post(api::maintain_now))
         .route("/pass/run", post(api::pass_run))
         .route("/cleanup/run", post(api::cleanup_run))
+        .route("/backup/status", get(api::backup_status))
+        .route("/backup/run", post(api::backup_run))
         .route("/vectorize", post(api::vectorize_now))
         .route("/hot-buffer/held", get(api::hot_buffer_held))
         .route("/search", post(api::search))
@@ -1374,6 +1388,7 @@ async fn build_parts_inner(
         let b = cfg.resolved_assets_bucket(st);
         store::AssetS3::from_store_config(st.store_config(), b).ok()
     });
+    let backup = Arc::new(backup::BackupState::from_env(cfg.state_dir.clone()));
     let app = Arc::new(App {
         cfg,
         store,
@@ -1395,6 +1410,8 @@ async fn build_parts_inner(
         assets_bucket_error: None,
         settings_secret,
         pass: Arc::new(pass::PassState::from_env()),
+        storage_health: Arc::new(storage_health::StorageHealthCache::new()),
+        backup,
         shutdown: tokio::sync::watch::channel(false).0,
     });
     queue.set_settings(settings);
@@ -1852,6 +1869,7 @@ pub async fn build() -> Result<Arc<App>, String> {
     };
 
     let settings_secret = cfg.init_settings_key()?;
+    let backup = Arc::new(backup::BackupState::from_env(cfg.state_dir.clone()));
     let app = Arc::new(App {
         cfg,
         store,
@@ -1873,6 +1891,8 @@ pub async fn build() -> Result<Arc<App>, String> {
         assets_bucket_error,
         settings_secret,
         pass: Arc::new(pass::PassState::from_env()),
+        storage_health: Arc::new(storage_health::StorageHealthCache::new()),
+        backup,
         shutdown: tokio::sync::watch::channel(false).0,
     });
 
@@ -1880,6 +1900,10 @@ pub async fn build() -> Result<Arc<App>, String> {
     queue.set_in_process(Arc::new(IntakeWorker { app: Arc::downgrade(&app) }));
     follow_settings(&app).await;
     queue.spawn_scheduler();
+
+    // Non-blocking startup storage health & backup destination probes (never delay boot).
+    storage_health::spawn_refresh(app.clone(), true);
+    backup::spawn_destination_probe(app.clone());
 
     // Guard 2a: ensure declared scalar & cosine IVF_SQ indexes on startup (under ONE_AT_A_TIME).
     if app.cfg.mem_resilience && app.vector_tables_ready() {

@@ -283,7 +283,7 @@ def test_the_instance_is_whole_ready_and_the_buffer_takes_it():
     with pytest.raises(ValueError, match="carries a vector"):
         dofm.block_instance(b, run_id="r", status=hb.MISSED, reason="x", vector=[0.0] * W, embedder_setup=None,
                             edges=[], provenance=prov)
-    # a passing block whose vector could not be made is not complete: written NOT ready (turn 2)
+    # a passing block whose vector could not be made is not complete: written NOT ready
     incomplete = dofm.block_instance(b, run_id="r", status=hb.PASSING, reason=None, vector=None,
                                      embedder_setup=None, edges=[], provenance=prov)
     assert (incomplete.ready, incomplete.vectors, incomplete.status) == (False, {}, "passing")

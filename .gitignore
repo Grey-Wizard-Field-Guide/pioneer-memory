@@ -1,3 +1,45 @@
-# release archives are built by scripts/release.sh, never committed; the README is
+# Build outputs, environments, caches, and runtime state
+/target/
+/client/.venv/
+/inputs/tools/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.scratch/
+state/
+state-*/
+*.log
+
+# Release archives are built by scripts/release.sh, never committed; the README is
 release/*
 !release/README.md
+
+# Binary & media hygiene: block images, video, archives, and model weights everywhere
+# outside explicit allow-listed product asset folders (assets/, manual/images/).
+# Route screenshots, mockups, test captures, and datasets to SeaweedFS (S3) or TMPDIR.
+*.png
+*.PNG
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.webp
+*.WEBP
+*.gif
+*.GIF
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.mkv
+*.MKV
+*.tar.*
+*.tgz
+*.zip
+*.gguf
+*.onnx
+*.safetensors
+
+!assets/**
+!manual/images/**

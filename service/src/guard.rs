@@ -232,6 +232,41 @@ impl HostGuard {
             ));
         }
 
+        // `GET /backup/status` carries local filesystem metadata; block cross-site/cross-origin browser reads.
+        if path == "/backup/status" {
+            if headers
+                .get_all("sec-fetch-site")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "cross_site_request",
+                    "cross-site browser requests to /backup/status are refused".into(),
+                ));
+            }
+            if let Some(origin_hdr) = headers.get(header::ORIGIN) {
+                let origin_str = origin_hdr.to_str().map_err(|_| {
+                    (StatusCode::FORBIDDEN, "forbidden_origin", "Origin header is not valid ASCII".to_string())
+                })?;
+                let (orig_host, orig_port) = parse_origin(origin_str).ok_or_else(|| {
+                    (StatusCode::FORBIDDEN, "forbidden_origin", "Origin header is refused".to_string())
+                })?;
+                if !self.authority_allowed(&orig_host, orig_port)
+                    || orig_host != host_name
+                    || orig_port != host_port
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "forbidden_origin",
+                        "cross-origin requests to /backup/status are refused".into(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
         if !is_mutating(method) {
             return Ok(());
         }
@@ -332,6 +367,24 @@ impl HostGuard {
                         ));
                     }
                     Some(_) => {}
+                }
+            } else if path == "/backup/run" {
+                match content_type {
+                    Some(ct) if ct == "application/json" || ct.ends_with("+json") => {}
+                    Some(_) => {
+                        return Err((
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported_content_type",
+                            "POST /backup/run requires Content-Type: application/json".into(),
+                        ));
+                    }
+                    None => {
+                        return Err((
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "missing_content_type",
+                            "POST /backup/run requires Content-Type: application/json".into(),
+                        ));
+                    }
                 }
             } else {
                 match content_type {

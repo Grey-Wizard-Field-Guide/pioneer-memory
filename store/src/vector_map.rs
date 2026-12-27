@@ -142,6 +142,13 @@ pub fn dimensionless_home_layouts() -> Vec<(&'static str, SchemaRef)> {
         ),
         (
             DIGEST_RUN,
+            // PROVENANCE INVARIANT (`digest_run.narration_fp`):
+            // `digest_run.narration_fp` is the initial run-creation stamp ONLY.
+            // DO NOT filter, group, or split active runs by this field — long-lived resumed runs
+            // legitimately span multiple models after a model switch.
+            // ALWAYS read per-item provenance (`session_cache.fingerprint` for beats,
+            // `narrative_summary.{narration_fp,rollup_fp}` for tiles) joined to `narrative_run`
+            // for model attribution, analytics, or Model Tournaments.
             schema(vec![s("run_id", false), s("session", false), s("narration_fp", false), s("created", false)]),
         ),
         (

@@ -634,7 +634,7 @@ pub(crate) async fn flush_in(store: &Store, t: &Tables, options: &FlushOptions) 
         return Ok(report);
     }
 
-    // 6. kill the buffer's history
+    // 6. kill the buffer's history (never pass delete_unverified=true; sweep aged orphans separately >= 6h)
     buffer
         .optimize(OptimizeAction::Compact { options: CompactionOptions::default(), remap_options: None })
         .await
@@ -647,6 +647,16 @@ pub(crate) async fn flush_in(store: &Store, t: &Tables, options: &FlushOptions) 
         })
         .await
         .map_err(|e| Error::Store(format!("{}: pruning: {e}", t.buffer)))?;
+    if let Err(e) = crate::writes::sweep_aged_orphans_on(
+        &buffer,
+        &t.buffer,
+        crate::ORPHAN_TRANSIENT_MIN_AGE_HOURS,
+        crate::ORPHAN_DELETE_CAP,
+    )
+    .await
+    {
+        eprintln!("flush :: {}: aged-orphan sweep skipped: {e}", t.buffer);
+    }
     report.buffer_versions = buffer.list_versions().await.map_err(store_err)?.len() as u64;
     Ok(report)
 }
@@ -778,16 +788,17 @@ pub async fn tell_worker(admin_url: &str, jobs: &[WorkerJob]) -> Result<(), Erro
 }
 
 /// When SeaweedFS's maintenance worker last finished a job, read from the admin run history: the
-/// newest `completed_at` across successful compaction, index optimization, and old-version cleanup
-/// runs, or `None` if no successful run is recorded. Used by startup health checks to warn when
-/// background maintenance has stalled.
+/// newest `completed_at` across successful compaction and index optimization runs, or `None` if no
+/// successful run is recorded. (`lance_cleanup_versions` is excluded because Datalake's `maintain.rs`
+/// is the single version-cleanup owner.) Used by startup health checks to warn when background
+/// maintenance has stalled.
 pub async fn worker_last_finished(admin_url: &str) -> Result<Option<String>, Error> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|e| Error::Config(format!("worker client: {e}")))?;
     let mut newest: Option<String> = None;
-    for job in ["lance_compact", "lance_optimize_indices", "lance_cleanup_versions"] {
+    for job in ["lance_compact", "lance_optimize_indices"] {
         let url = format!("{}/api/plugin/job-types/{job}/runs", admin_url.trim_end_matches('/'));
         let body: serde_json::Value = http
             .get(&url)

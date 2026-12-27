@@ -263,7 +263,7 @@ def test_a_removal_reads_home_at_the_last_flush(store):
     assert d.signals == [], "home at the pin does not hold the node yet"
 
 
-# ---- the live reads (turn 6) ---------------------------------------------------------------------------
+# ---- the live reads ------------------------------------------------------------------------------------
 
 B1, B2, B3 = "object:narration:s/000001", "object:narration:s/000002", "object:narration:s/000003"
 

@@ -37,9 +37,13 @@ mod stats;
 mod tree;
 pub use tree::{id_key, to_hex, FillRow, TreeRow, TREE_FP};
 mod stores;
+pub mod storage_health;
 mod vector_map;
 mod writes;
-pub use writes::NewAsset;
+pub use writes::{
+    sweep_aged_orphans_on, NewAsset, OrphanSweepReport, ORPHAN_CLOCK_SKEW_MAX_SECS, ORPHAN_DELETE_CAP,
+    ORPHAN_MIN_AGE_HOURS, ORPHAN_TRANSIENT_MIN_AGE_HOURS,
+};
 
 pub use narration::{
     resolve, status_of, NarrationBeat, NarrationExtent, NarrationTile, Status, GAP, INTERRUPTED, NO_OUTPUT,

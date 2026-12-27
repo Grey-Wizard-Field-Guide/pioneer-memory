@@ -28,6 +28,7 @@ pub fn test_config(state: &std::path::Path) -> Config {
         roles_file: std::path::PathBuf::from("inputs/tools/llm-roles.toml"),
         embedding_type: "embedder".into(),
         worker_admin: None,
+        seaweedfs_master: None,
         flush_projects: false,
         index_cache_mb: store::CacheSizes::DEFAULT_INDEX_MB,
         metadata_cache_mb: store::CacheSizes::DEFAULT_METADATA_MB,

@@ -1661,6 +1661,12 @@ impl Queue {
     /// stale boundary tiles and narrates only the positions no beat fills. A run is minted only when
     /// the session has none (narration extends rather than minting a new run). A command that names `--run`
     /// itself is run as it is written. The choice is written into the job's log.
+    ///
+    /// PROVENANCE INVARIANT (`digest_run.narration_fp`):
+    /// `digest_run.narration_fp` is the initial run-creation stamp ONLY. DO NOT filter, group, or split
+    /// active runs by `digest_run.narration_fp` — resumed runs legitimately span multiple models after a
+    /// model switch. Always read per-item provenance (`session_cache.fingerprint` for beats,
+    /// `narrative_summary.{narration_fp,rollup_fp}` for tiles) for attribution, analytics, or Model Tournaments.
     async fn narrate_extends(
         &self,
         job: &Job,

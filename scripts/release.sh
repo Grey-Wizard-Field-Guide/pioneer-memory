@@ -90,7 +90,7 @@ traced() {   # traced <entry module> ... -> file names, one per line
     python3 "$SPIKE/scripts/release-imports.py" "$TOOLS" "$@" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(d["local"]))'
 }
 mapfile -t STAGE_SCRIPTS < <(python3 "$SPIKE/scripts/release-forms.py" scripts "$FORMS/stages.toml" | sed 's/\.py$//')
-mapfile -t DATALAKE_PY < <(traced "${STAGE_SCRIPTS[@]}")
+mapfile -t DATALAKE_PY < <(traced "${STAGE_SCRIPTS[@]}" memory_backup)
 mapfile -t BUILDER_PY < <(traced distillation_service)
 
 tools_into() {   # tools_into <program folder> <file> ...

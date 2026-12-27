@@ -1385,7 +1385,13 @@ class Digest:
         tools = self.narrator.view == "signal"
         self.exch = narrate.Exchanges(db, session, tools)
         self.N = len(self.exch)
-        # run identity: mint a new run row, or resume an existing one
+        # run identity: mint a new run row, or resume an existing one.
+        # PROVENANCE INVARIANT (`digest_run.narration_fp`):
+        # `digest_run.narration_fp` is the initial run-creation stamp ONLY. DO NOT filter, group, or
+        # split active runs by this field — long-lived resumed runs legitimately span multiple models
+        # after a model switch. Always read per-item provenance (`session_cache.fingerprint` for beats,
+        # `narrative_summary.{narration_fp,rollup_fp}` for tiles) joined to `narrative_run` for model
+        # attribution, analytics, or Model Tournaments.
         self.run_id = run_id or ("run_" + uuid.uuid4().hex[:12])
         if run_id is None:
             store.append_rows(db, "digest_run", [{"run_id": self.run_id, "session": session,
@@ -1425,6 +1431,57 @@ class Digest:
         # (`hb.pending_nodes`), not from the failure log: the `embed_failed` row stays as diagnostic detail.
         built = self.built()
         self._take_built(built, [] if self.resilient else self.pending())
+        self._reconcile_drifted_bounds()
+
+    def _reconcile_drifted_bounds(self) -> None:
+        """Detect historical turn-boundary drift (e.g. role backfill shrinking exchange starts below
+        already-narrated beat positions) and re-anchor `self.exch` without re-narrating old beats.
+
+        Zero extra queries on normal aligned sessions."""
+        drifted = False
+        if self.beat_span:
+            last_k = max(self.beat_span)
+            if last_k < len(self.exch.bounds) and self.exch.bounds[last_k]["first_seq"] != self.beat_span[last_k][0]:
+                drifted = True
+            elif last_k == self.N - 1 and self.exch.bounds[last_k]["last_seq"] > self.beat_span[last_k][1]:
+                probe = hb.live_nodes([block_node_id(beat_id(self.session, self.N))], include_placed=self.resilient)
+                if probe:
+                    drifted = True
+        elif self.N == 0:
+            probe = hb.live_nodes([block_node_id(beat_id(self.session, 0))], include_placed=self.resilient)
+            if probe:
+                drifted = True
+        if not drifted:
+            return
+        all_beats = hb.live_blocks(session=self.session, beats=True, tiles=False, include_placed=self.resilient)
+        all_spans = {
+            b.block.seq: (b.block.first_seq, b.block.last_seq)
+            for b in all_beats
+            if isinstance(b.block, hb.BeatRecord)
+        }
+        if not all_spans:
+            return
+        old_n = self.N
+        if not self.exch.reanchor(all_spans):
+            return
+        self.N = len(self.exch)
+        max_pos = max(all_spans)
+        narrated_to = max(ls for _, ls in all_spans.values())
+        self.beat_seq.clear()
+        self.beat_span.clear()
+        self.beat_ids.clear()
+        self.tile_hi.clear()
+        self.status.clear()
+        self.held.clear()
+        self._gaps = None
+        built = self.built()
+        self._take_built(built, [] if self.resilient else self.pending())
+        print(
+            f"digest_forward: turn-boundary drift on {self.session} "
+            f"(raw starts={old_n}, existing beats={max_pos + 1}); "
+            f"anchored 0..{max_pos} and appended {self.N - (max_pos + 1)} exchange(s) past seq {narrated_to}",
+            flush=True,
+        )
 
     def _recipe_for(self, rank: int) -> str:
         """The rollup recipe fingerprint that builds rank `rank` — the per-rank size split."""

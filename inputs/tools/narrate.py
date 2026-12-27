@@ -843,29 +843,69 @@ def _q(s: str) -> str:
 RANGE_CLAUSES = 32          # seq ranges per `raw` query — keeps one filter expression a sane size.
 
 
-def _session_bounds(db, session: str, stats: dict | None = None) -> list[dict]:
-    """Every exchange's raw-row span and its starting turn's clock, in order: [{first_seq, last_seq, ts}].
+def _build_bounds(seqs: list[int], starts: list[dict]) -> list[dict]:
+    """Build exchange spans [{first_seq, last_seq, ts}] from sorted raw seqs and sorted start rows."""
+    out: list[dict] = []
+    for n, r in enumerate(starts):
+        nxt = starts[n + 1]["seq"] if n + 1 < len(starts) else None
+        end = (bisect.bisect_left(seqs, nxt) if nxt is not None else len(seqs)) - 1
+        out.append({"first_seq": r["seq"], "last_seq": seqs[end], "ts": r.get("ts") or ""})
+    return out
 
-    The same boundaries `_exchanges` draws — a user-message turn with text starts one, the following rows
-    attach until the next — established WITHOUT rendering anything, so `len()` of this is N and a pass
-    that narrates nothing stops here. Two queries:
 
-      * every row's `seq` (that column alone), which is what says where one span ends: an exchange runs
-        to the last row before the next start, and `seq` need not be contiguous;
-      * the CANDIDATE starts — `role = 'user' AND kind = 'message'` — with their `ts` and their `text`.
+def _anchor_bounds(seqs: list[int], starts: list[dict], beat_spans: dict[int, tuple[int, int]] | None) -> list[dict]:
+    """Align exchange bounds with already-narrated beat spans when historical start rows shifted.
 
-    The second one reads text, and that is `_exchanges`'s own start rule forcing it: a user turn whose
-    text is blank does NOT start an exchange (it renders to nothing and attaches to the one before), so
-    whether a candidate is a start is a question about its text. The test is made HERE, in Python, by the
-    same `.strip()` the old path used — pushing it into the filter as `btrim`/`text = ''`/`regexp_like`
-    was measured at 0.9-1.2 s wall and ~7 s CPU, because a predicate over `text` costs the whole 1.35M-row
-    column, while pulling the matched rows' text costs only theirs (~60 ms for a 1,700-exchange session).
+    Beats are append-only by 0-based position and each records the `(first_seq, last_seq)` raw span it
+    was narrated from. When historical rows inside `0..narrated_to` are reclassified (for example,
+    `<task-notification>` rows flipped from `user:message` to `system:task_notification`), a fresh
+    count of starts from seq 0 shrinks below the existing beat count, colliding new exchanges onto
+    already-built positions and freezing narration.
 
-    So this is NOT free of raw text, and `stats` says so rather than hiding it: {seq_rows, start_rows} —
-    the rows whose `seq` was read, and the candidate rows whose text was. It is the only text the
-    boundaries cost, it is bounded by the session's USER turns rather than its rows, and it is the price
-    of the start rule; the narration content proper — what a beat is narrated from — is `Exchanges`.
+    When `beat_spans` is already aligned (`max_pos < len(plain)` and `plain[max_pos].first_seq` matches
+    the last existing beat's `first_seq`), this returns the plain bounds unchanged. Otherwise, positions
+    `0..max_pos` stay anchored to their recorded spans, the last existing beat extends across any
+    trailing non-start rows before the next new exchange, and every start strictly after `narrated_to`
+    appends cleanly at `max_pos + 1, max_pos + 2, ...`.
     """
+    plain = _build_bounds(seqs, starts)
+    if not beat_spans:
+        return plain
+    max_pos = max(beat_spans)
+    last_first, _last_end = beat_spans[max_pos]
+    narrated_to = max(ls for _, ls in beat_spans.values())
+    if max_pos < len(plain) and plain[max_pos]["first_seq"] == last_first:
+        return plain
+
+    ts_by_seq = {r["seq"]: (r.get("ts") or "") for r in starts}
+    anchored: list[dict] = []
+    for k in range(max_pos + 1):
+        if k in beat_spans:
+            fs, ls = beat_spans[k]
+            anchored.append({"first_seq": fs, "last_seq": ls, "ts": ts_by_seq.get(fs, "")})
+        else:
+            prev_end = anchored[-1]["last_seq"] if anchored else -1
+            next_k = next((j for j in range(k + 1, max_pos + 1) if j in beat_spans), None)
+            next_first = beat_spans[next_k][0] if next_k is not None else prev_end + 1
+            if k < len(plain) and prev_end < plain[k]["first_seq"] < next_first:
+                anchored.append(plain[k])
+            else:
+                anchored.append({"first_seq": prev_end + 1, "last_seq": max(prev_end, next_first - 1), "ts": ""})
+
+    new_starts = [r for r in starts if r["seq"] > narrated_to]
+    if seqs:
+        if new_starts:
+            tail_idx = bisect.bisect_left(seqs, new_starts[0]["seq"]) - 1
+            if tail_idx >= 0 and seqs[tail_idx] > anchored[max_pos]["last_seq"]:
+                anchored[max_pos]["last_seq"] = seqs[tail_idx]
+        elif seqs[-1] > anchored[max_pos]["last_seq"]:
+            anchored[max_pos]["last_seq"] = seqs[-1]
+
+    anchored.extend(_build_bounds(seqs, new_starts))
+    return anchored
+
+
+def _fetch_bounds_inputs(db, session: str, stats: dict | None = None) -> tuple[list[int], list[dict]]:
     t = db.open_table("raw")
     where = f"session = {_q(session)}"
     seqs = sorted(r["seq"] for r in t.search().where(where)
@@ -875,12 +915,21 @@ def _session_bounds(db, session: str, stats: dict | None = None) -> list[dict]:
     if stats is not None:
         stats["seq_rows"], stats["start_rows"] = len(seqs), len(cand)
     starts = sorted((r for r in cand if (r.get("text") or "").strip()), key=lambda r: r["seq"])
-    out: list[dict] = []
-    for n, r in enumerate(starts):
-        nxt = starts[n + 1]["seq"] if n + 1 < len(starts) else None
-        end = (bisect.bisect_left(seqs, nxt) if nxt is not None else len(seqs)) - 1
-        out.append({"first_seq": r["seq"], "last_seq": seqs[end], "ts": r.get("ts") or ""})
-    return out
+    return seqs, starts
+
+
+def _session_bounds(db, session: str, stats: dict | None = None,
+                    beat_spans: dict[int, tuple[int, int]] | None = None) -> list[dict]:
+    """Every exchange's raw-row span and its starting turn's clock, in order: [{first_seq, last_seq, ts}].
+
+    The same boundaries `_exchanges` draws — a user-message or agent-mail turn with text starts one,
+    the following rows attach until the next — established WITHOUT rendering anything, so `len()` of
+    this is N and a pass that narrates nothing stops here. When `beat_spans` is given and historical
+    start rows have drifted, already-built positions stay anchored to their recorded spans and new
+    exchanges past `narrated_to` append monotonically after them.
+    """
+    seqs, starts = _fetch_bounds_inputs(db, session, stats)
+    return _anchor_bounds(seqs, starts, beat_spans)
 
 
 class Exchanges:
@@ -901,14 +950,28 @@ class Exchanges:
     nothing. `bounds_cost` is what settling the boundaries cost on top of that (see `_session_bounds`).
     """
 
-    def __init__(self, db, session: str, tools: bool) -> None:
+    def __init__(self, db, session: str, tools: bool,
+                 beat_spans: dict[int, tuple[int, int]] | None = None) -> None:
         self.db, self.session, self.tools = db, session, tools
         self.bounds_cost: dict = {}        # {seq_rows, start_rows} — what the COUNT cost (see above)
-        self.bounds = _session_bounds(db, session, self.bounds_cost)
+        self._seqs, self._starts = _fetch_bounds_inputs(db, session, self.bounds_cost)
+        self.bounds = _anchor_bounds(self._seqs, self._starts, beat_spans)
         self.rows_read = 0                 # raw rows of TEXT pulled for NARRATION (the content cost)
         self.queries = 0                   # how many `raw` range queries that took
         self._cache: dict[int, dict] = {}
         self._lock = threading.Lock()
+
+    def reanchor(self, beat_spans: dict[int, tuple[int, int]]) -> bool:
+        """Re-align `self.bounds` against full existing `beat_spans` without re-querying `raw`.
+
+        Returns True when the bounds changed (historical turn-boundary drift detected)."""
+        anchored = _anchor_bounds(self._seqs, self._starts, beat_spans)
+        if anchored == self.bounds:
+            return False
+        with self._lock:
+            self.bounds = anchored
+            self._cache.clear()
+        return True
 
     def __len__(self) -> int:
         return len(self.bounds)

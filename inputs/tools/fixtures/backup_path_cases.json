@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "description": "Shared backup destination path-policy test vector. Both Rust (service/src/backup.rs) and Python (inputs/tools/test_memory_backup.py) MUST pass every case identically.",
+  "cases": [
+    {
+      "id": "valid_home_backups_subdir",
+      "path": "{HOME}/Backups/pioneer-memory",
+      "allowed": true
+    },
+    {
+      "id": "valid_home_documents_subdir",
+      "path": "{HOME}/Documents/MemoryBackups",
+      "allowed": true
+    },
+    {
+      "id": "valid_run_media_current_user",
+      "path": "{RUN_MEDIA_USER}/usb-drive/pioneer-backups",
+      "allowed": true
+    },
+    {
+      "id": "valid_var_home_current_user",
+      "path": "/var/home/{USER}/Backups/pioneer-memory",
+      "allowed": true
+    },
+    {
+      "id": "valid_media_mount",
+      "path": "/media/{USER}/external-ssd/pioneer-memory",
+      "allowed": true
+    },
+    {
+      "id": "valid_mnt_nas",
+      "path": "/mnt/nas/pioneer-memory",
+      "allowed": true
+    },
+    {
+      "id": "valid_nonexistent_leaf_under_valid_dir",
+      "path": "{HOME}/Backups/new-backup-folder",
+      "allowed": true
+    },
+    {
+      "id": "reject_empty",
+      "path": "",
+      "allowed": false
+    },
+    {
+      "id": "reject_relative_path",
+      "path": "Backups/pioneer-memory",
+      "allowed": false
+    },
+    {
+      "id": "reject_dotdot_traversal",
+      "path": "{HOME}/Backups/../escape",
+      "allowed": false,
+      "expected_code": "invalid_destination"
+    },
+    {
+      "id": "reject_dot_component",
+      "path": "{HOME}/Backups/./sub",
+      "allowed": false,
+      "expected_code": "invalid_destination"
+    },
+    {
+      "id": "reject_del_control_char",
+      "path": "{HOME}/Backups/bad\u007fname",
+      "allowed": false,
+      "expected_code": "invalid_destination"
+    },
+    {
+      "id": "reject_bidi_override_char",
+      "path": "{HOME}/Backups/safe\u202efake",
+      "allowed": false,
+      "expected_code": "invalid_destination"
+    },
+    {
+      "id": "reject_root_slash",
+      "path": "/",
+      "allowed": false
+    },
+    {
+      "id": "reject_home_itself",
+      "path": "{HOME}",
+      "allowed": false
+    },
+    {
+      "id": "reject_hidden_under_home_pioneer",
+      "path": "{HOME}/.pioneer",
+      "allowed": false
+    },
+    {
+      "id": "reject_hidden_under_home_pioneer_child",
+      "path": "{HOME}/.pioneer/backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_hidden_under_home_ssh",
+      "path": "{HOME}/.ssh",
+      "allowed": false
+    },
+    {
+      "id": "reject_hidden_under_home_config",
+      "path": "{HOME}/.config/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_hidden_under_home_gnupg",
+      "path": "{HOME}/.gnupg/backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_etc",
+      "path": "/etc/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_proc",
+      "path": "/proc/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_sys",
+      "path": "/sys/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_dev",
+      "path": "/dev/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_boot",
+      "path": "/boot/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_usr",
+      "path": "/usr/local/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_bin",
+      "path": "/bin/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_sbin",
+      "path": "/sbin/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_lib",
+      "path": "/lib/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_lib64",
+      "path": "/lib64/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_var",
+      "path": "/var/backups/pioneer",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_opt",
+      "path": "/opt/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_tmp",
+      "path": "/tmp/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_srv",
+      "path": "/srv/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_root",
+      "path": "/root/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_macos_system",
+      "path": "/System/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_os_macos_library",
+      "path": "/Library/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_run_top",
+      "path": "/run/pioneer-backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_run_media_root",
+      "path": "/run/media",
+      "allowed": false
+    },
+    {
+      "id": "reject_run_media_user_root_only",
+      "path": "{RUN_MEDIA_USER}",
+      "allowed": false
+    },
+    {
+      "id": "reject_run_media_other_user",
+      "path": "/run/media/other-user-not-me/usb-drive/backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_state_dir_exact",
+      "path": "{STATE_DIR}",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_state_dir_child",
+      "path": "{STATE_DIR}/backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_state_dir_ancestor",
+      "path": "{STATE_PARENT}",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_spike_dir_child",
+      "path": "{SPIKE_DIR}/backups",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_live_data_dir_exact",
+      "path": "{LIVE_DATA_DIR}",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_live_data_dir_child",
+      "path": "{LIVE_DATA_DIR}/snapshots",
+      "allowed": false
+    },
+    {
+      "id": "reject_self_nest_backup_tmpdir",
+      "path": "{BACKUP_TMPDIR}/sub",
+      "allowed": false
+    },
+    {
+      "id": "reject_symlink_target",
+      "path": "{SYMLINK_DIR}",
+      "allowed": false,
+      "expected_code": "symlink_not_allowed"
+    },
+    {
+      "id": "reject_symlink_ancestor",
+      "path": "{SYMLINK_DIR}/nested-backups",
+      "allowed": false,
+      "expected_code": "symlink_not_allowed"
+    },
+    {
+      "id": "reject_world_writable_nonsticky_ancestor",
+      "path": "{WORLD_WRITABLE_DIR}/pioneer-backups",
+      "allowed": false,
+      "expected_code": "unsafe_permissions"
+    }
+  ]
+}

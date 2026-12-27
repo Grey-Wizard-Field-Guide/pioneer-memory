@@ -87,6 +87,9 @@ pub struct SessionRow {
     pub narrated_to: i64,
     /// A sub-agent thread.
     pub is_subagent: bool,
+    /// Classification kind from `session_stats` (e.g. `conversation`, `side-file`, `superseded`, `sdk-run`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     /// The conversation this one branches from, `""` for none.
     #[serde(default)]
     pub origin: String,
@@ -95,7 +98,25 @@ pub struct SessionRow {
     pub branch_point: Option<i64>,
 }
 
+/// Session kinds explicitly excluded from distillation (`inputs/tools/decisions.toml`).
+const EXCLUDED_KINDS: [&str; 9] = [
+    "side-file",
+    "superseded",
+    "nothing-said",
+    "sub-agent",
+    "compaction",
+    "side-question",
+    "workflow",
+    "spawned-thread",
+    "sdk-run",
+];
+
 impl SessionRow {
+    /// Whether this session is excluded from distillation (sub-agent or excluded `kind`).
+    pub fn is_excluded(&self) -> bool {
+        self.is_subagent || EXCLUDED_KINDS.contains(&self.kind.as_str())
+    }
+
     /// The readable tail of a session id: what the list shows when nothing named it.
     pub fn fallback_title(session: &str) -> String {
         match session.rsplit("__").next() {
@@ -343,6 +364,9 @@ impl SessionIndex {
                 row.created = stat.created.clone();
             }
             row.is_subagent = stat.is_subagent;
+            if !stat.kind.is_empty() {
+                row.kind = stat.kind.clone();
+            }
             row.origin = stat.origin.clone();
             row.branch_point = stat.branch_point;
             // The record carries the given name; it is shown first. Without one, the generated title, else the
@@ -451,17 +475,16 @@ impl SessionIndex {
 
     /// Sessions whose `raw` rows run past the last beat of their newest narration (`/health`).
     ///
-    /// Sub-agent threads are not counted. They are deliberately never distilled, so counting them
-    /// made this number one that could never reach zero: 46 of the 50 it reported were sessions
-    /// nobody intended to summarise. A number that always reads red is a number nobody reads.
-    /// The decision needs no separate record — `is_subagent` on the row IS the record, and the rule
-    /// that sub-agent threads are not distilled is what makes it a decision rather than an omission.
+    /// Excluded non-conversation classes (sub-agents, `side-file`, `superseded`, `nothing-said`,
+    /// `sdk-run`, etc. — matching `inputs/tools/decisions.toml`) are not counted: they are
+    /// deliberately never distilled, so counting them made this number permanently red with
+    /// binary/text side-files (`.png`, `.txt`, `.md`) and sub-agent threads.
     pub fn behind(&self) -> Vec<(String, usize, i64)> {
         self.rows
             .read()
             .unwrap()
             .iter()
-            .filter(|r| !r.is_subagent)
+            .filter(|r| !r.is_excluded())
             .filter(|r| r.messages as i64 > r.narrated_to + 1)
             .map(|r| (r.session.clone(), r.messages, r.narrated_to))
             .collect()
@@ -469,8 +492,8 @@ impl SessionIndex {
 
     /// The sessions a catch-up poke should distil: **distilled before, and since fallen behind.**
     ///
-    /// Sub-agent threads are never poked: they are deliberately not distilled, so a narration
-    /// queued for one would be paid work nobody asked for.
+    /// Excluded classes (sub-agents, side-files, etc.) are never poked: they are deliberately not
+    /// distilled, so a narration queued for one would be paid work nobody asked for.
     ///
     /// `narrated_to` is -1 for a session with no run, so `>= 0` is exactly "has been distilled
     /// before". A session that has never been distilled at all is left alone on purpose: the behind
@@ -484,7 +507,7 @@ impl SessionIndex {
             .read()
             .unwrap()
             .iter()
-            .filter(|r| !r.is_subagent && r.narrated_to >= 0 && r.messages as i64 > r.narrated_to + 1)
+            .filter(|r| !r.is_excluded() && r.narrated_to >= 0 && r.messages as i64 > r.narrated_to + 1)
             .map(|r| (r.session.clone(), r.messages as i64 - r.narrated_to))
             .collect();
         behind.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -494,8 +517,8 @@ impl SessionIndex {
     /// The weekly sweep's arc: **every** distilled session, in id order, starting after `after` and
     /// wrapping round at the end, at most `cap` of them.
     ///
-    /// `narrated_to >= 0` is "has been distilled", as it is for the catch-up poke; a sub-agent
-    /// thread is never distilled, so it is never swept either. A session that has never been
+    /// `narrated_to >= 0` is "has been distilled", as it is for the catch-up poke; an excluded
+    /// session is never distilled, so it is never swept either. A session that has never been
     /// distilled has no beats for the reader to read.
     ///
     /// The list is the whole circuit, not the sessions that moved — that is the point of the weekly
@@ -508,7 +531,7 @@ impl SessionIndex {
             .read()
             .unwrap()
             .iter()
-            .filter(|r| !r.is_subagent && r.narrated_to >= 0)
+            .filter(|r| !r.is_excluded() && r.narrated_to >= 0)
             .map(|r| r.session.clone())
             .collect();
         ids.sort();
@@ -553,6 +576,33 @@ mod poke_tests {
             vec!["a-real-session".to_string()],
             "and it is never poked, however far behind it looks"
         );
+    }
+
+    #[test]
+    fn excluded_non_conversation_kinds_are_never_counted_behind_poked_or_swept() {
+        let with_kind = |session: &str, kind: &str, messages: usize, narrated_to: i64| {
+            let mut r = row(session, messages, narrated_to);
+            r.kind = kind.into();
+            r
+        };
+        let ix = index(vec![
+            with_kind("proj__s1__tool-results__shot.png", "side-file", 1, -1),
+            with_kind("proj__memory__MEMORY.md", "side-file", 1, -1),
+            with_kind("proj__s1__superseded__0-10", "superseded", 11, 5),
+            with_kind("proj__empty", "nothing-said", 2, -1),
+            with_kind("proj__sdk", "sdk-run", 50, 20),
+            with_kind("proj__sub", "sub-agent", 30, 10),
+            with_kind("proj__compaction", "compaction", 10, -1),
+            with_kind("proj__sideq", "side-question", 10, -1),
+            with_kind("proj__wf", "workflow", 10, -1),
+            with_kind("proj__spawned", "spawned-thread", 10, -1),
+            with_kind("real-conv", "conversation", 100, 90),
+            with_kind("legacy-unlabelled", "", 50, -1),
+        ]);
+        let behind: Vec<String> = ix.behind().into_iter().map(|(s, _, _)| s).collect();
+        assert_eq!(behind, vec!["real-conv".to_string(), "legacy-unlabelled".to_string()]);
+        assert_eq!(ix.behind_distilled(10), vec!["real-conv".to_string()]);
+        assert_eq!(ix.distilled_after("", 10), vec!["real-conv".to_string()]);
     }
 
     #[test]
@@ -703,6 +753,7 @@ fn compose(
         last_received: String::new(),
         narrated_to,
         is_subagent: stat.is_subagent,
+        kind: stat.kind.clone(),
         origin: stat.origin.clone(),
         branch_point: stat.branch_point,
     }

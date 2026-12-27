@@ -15,7 +15,7 @@
 #   store.*             the Datalake Service's own settings, listed below.
 
 # The list's version, in every answer. Adding a key raises it; a key's type or meaning never changes.
-list = 1
+list = 2
 
 [models]
 # How a call is made.
@@ -85,3 +85,33 @@ max = 23
 also = ["off"]
 default = 3
 meaning = "the local hour the night's pass runs; off: no night"
+
+# --- backup.* ---------------------------------------------------------------------------------------------
+# Customer Memory backup settings. `backup.destination` is validated by the rule-based path validator on
+# every PUT and again when a backup starts.
+
+[backup."backup.destination"]
+type = "path"
+nullable = true
+# no default line: default is null (not configured until the person picks a backup folder)
+meaning = "folder where Pioneer writes verified Memory backups (local folder, USB drive, or mounted NAS)"
+
+[backup."backup.schedule"]
+type = "choice"
+choices = ["off", "daily"]
+default = "off"
+meaning = "automatic backup schedule; daily runs once per day during the nightly maintenance hour"
+
+[backup."backup.retention_daily"]
+type = "integer"
+min = 1
+max = 30
+default = 7
+meaning = "number of daily Memory snapshots to keep before older snapshots are pruned"
+
+[backup."backup.retention_weekly"]
+type = "integer"
+min = 0
+max = 12
+default = 4
+meaning = "number of older weekly Memory snapshots to keep in addition to daily snapshots"

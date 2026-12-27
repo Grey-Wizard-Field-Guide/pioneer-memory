@@ -218,7 +218,8 @@ def check(db, session: str, rec: dict, *, night: bool, tools: bool, timing: dict
     t0 = time.time()
     run = narration.newest_run(db, session)
     run_id = run["run_id"] if run else None
-    beats = {b.block.seq: b.block for b in hb.live_blocks(session=session, beats=True, tiles=False)
+    resilient = os.environ.get("DT_FLAG_MEM_RESILIENCE", "").strip().lower() in ("1", "true", "yes", "on")
+    beats = {b.block.seq: b.block for b in hb.live_blocks(session=session, beats=True, tiles=False, include_placed=resilient)
              if isinstance(b.block, hb.BeatRecord)}
     tick("blocks_s", t0)
     spans = {i: (b.first_seq, b.last_seq) for i, b in beats.items()}
@@ -227,7 +228,7 @@ def check(db, session: str, rec: dict, *, night: bool, tools: bool, timing: dict
     # Grown beat — every beat against where its exchange ends now (at night; hourly checks run during narration)
     if night and spans:
         t0 = time.time()
-        for g in narrate.grown(db, session, spans, narrate._session_bounds(db, session), tools):
+        for g in narrate.grown(db, session, spans, narrate._session_bounds(db, session, beat_spans=spans), tools):
             out.append({"session": session, "kind": GROWN, "old": g["old"],
                         "detail": f"beat {g['beat']} narrated to raw row {g['was']}; its exchange now runs to "
                                   f"{g['now']} ({g['rows']} narratable row(s) in between, newest {g['newest']})"})

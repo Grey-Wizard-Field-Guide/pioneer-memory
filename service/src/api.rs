@@ -92,6 +92,7 @@ pub async fn health(State(app): Sh) -> Response {
         "behind": behind,
         "sessions_ready": app.sessions.ready(),
         "pass": app.pass.health_json(),
+        "storage_health": app.storage_health.health_json(),
     }))
     .into_response()
 }
@@ -1057,18 +1058,28 @@ pub async fn maintain_now(State(app): Sh) -> Response {
 
 fn start_blocked_response(blocked: crate::pass::StartBlocked) -> Response {
     match blocked {
-        crate::pass::StartBlocked::AlreadyRunning { kind, started } => err(
+        crate::pass::StartBlocked::AlreadyRunning { kind, started } => (
             StatusCode::CONFLICT,
-            "already_running",
-            &format!("a memory {kind} is already running"),
-            json!({ "kind": kind, "started": started }),
-        ),
-        crate::pass::StartBlocked::Cooldown { retry_after_s } => err(
+            Json(json!({
+                "error": "already_running",
+                "code": "already_running",
+                "message": format!("a memory {kind} is already running"),
+                "started": started,
+                "detail": { "kind": kind, "started": started },
+            })),
+        )
+            .into_response(),
+        crate::pass::StartBlocked::Cooldown { retry_after_s } => (
             StatusCode::TOO_MANY_REQUESTS,
-            "cooldown",
-            "wait a few seconds before starting another run",
-            json!({ "retry_after_s": retry_after_s }),
-        ),
+            Json(json!({
+                "error": "cooldown",
+                "code": "cooldown",
+                "retry_after_seconds": retry_after_s,
+                "message": format!("wait {retry_after_s}s before starting another run"),
+                "detail": { "retry_after_s": retry_after_s, "retry_after_seconds": retry_after_s },
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -1123,7 +1134,29 @@ pub async fn pass_run(State(app): Sh) -> Response {
 }
 
 /// `POST /cleanup/run`: trigger a non-blocking maintenance and cleanup pass in the background.
-pub async fn cleanup_run(State(app): Sh) -> Response {
+/// Requires loopback peer + `Authorization: Bearer <settings-key>`.
+pub async fn cleanup_run(
+    State(app): Sh,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let peer = peer.map(|ConnectInfo(a)| a);
+    if !settings_write_allowed(peer) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "local_only",
+            "cleanup may only be triggered from this machine (a loopback address)",
+            json!({ "from": peer.map(|a| a.ip().to_string()) }),
+        );
+    }
+    if !crate::guard::bearer_matches(&headers, &app.settings_secret) {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "cleanup requires the Datalake launch secret (Authorization: Bearer <settings-key>)",
+            json!({}),
+        );
+    }
     let Some(store) = &app.store else { return no_store() };
     if !store.is_table_bucket() {
         return err(
@@ -1153,6 +1186,167 @@ pub async fn cleanup_run(State(app): Sh) -> Response {
             "kind": "cleanup",
             "status": "running",
             "started": started,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /backup/status`: instant non-blocking (`< 1 ms`) cached backup status, loopback-only.
+pub async fn backup_status(
+    State(app): Sh,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+) -> Response {
+    let peer = peer.map(|ConnectInfo(a)| a);
+    if !settings_write_allowed(peer) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "local_only",
+            "backup status is restricted to this machine (a loopback address)",
+            json!({ "from": peer.map(|a| a.ip().to_string()) }),
+        );
+    }
+    Json(app.backup.status_json(&app.settings, &app.cfg)).into_response()
+}
+
+/// `POST /backup/run`: trigger a non-blocking verified backup to the validated saved `backup.destination`.
+/// Enforces loopback IP + `Authorization: Bearer <settings-key>` + `Content-Type: application/json` + `{}` body only.
+pub async fn backup_run(
+    State(app): Sh,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let peer = peer.map(|ConnectInfo(a)| a);
+    if !settings_write_allowed(peer) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "local_only",
+            "backups may only be triggered from this machine (a loopback address)",
+            json!({ "from": peer.map(|a| a.ip().to_string()) }),
+        );
+    }
+    if !crate::guard::bearer_matches(&headers, &app.settings_secret) {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "backup triggers require the Datalake launch secret (Authorization: Bearer <settings-key>)",
+            json!({}),
+        );
+    }
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .is_some_and(|ct| ct == "application/json" || ct.ends_with("+json"));
+    if !ct_ok {
+        return err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_content_type",
+            "POST /backup/run requires Content-Type: application/json",
+            json!({}),
+        );
+    }
+    // Accept `{}` only (no ad-hoc destination override).
+    if !body.is_empty() {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(m)) if m.is_empty() => {}
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_body",
+                        "code": "invalid_body",
+                        "message": "POST /backup/run accepts an empty JSON object {} only; configure backup.destination via Settings first",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let Some(store) = &app.store else { return no_store() };
+    if !store.is_table_bucket() {
+        return err(
+            StatusCode::CONFLICT,
+            "not_a_table_bucket",
+            "backup requires a table bucket",
+            json!({}),
+        );
+    }
+
+    let Some(dest_str) = app
+        .settings
+        .value("backup.destination")
+        .and_then(|v| v.as_str().map(String::from))
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "no_destination",
+                "code": "no_destination",
+                "message": crate::backup::BackupErrorCode::NoDestination.message(),
+            })),
+        )
+            .into_response();
+    };
+
+    let path_ctx = crate::backup::PathContext::from_env(
+        Some(app.cfg.state_dir.clone()),
+        Some(app.cfg.spike_dir.clone()),
+        None,
+    );
+    let dest = match crate::backup::validate_destination(&dest_str, &path_ctx) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": e.code.as_str(),
+                    "code": e.code.as_str(),
+                    "message": e.message,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let guard = match app.backup.try_start(true) {
+        Ok(g) => g,
+        Err(crate::backup::BackupStartBlocked::AlreadyRunning { started }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "already_running",
+                    "code": "already_running",
+                    "started": started,
+                    "message": crate::backup::BackupErrorCode::AlreadyRunning.message(),
+                })),
+            )
+                .into_response();
+        }
+        Err(crate::backup::BackupStartBlocked::Cooldown { retry_after_seconds }) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "cooldown",
+                    "code": "cooldown",
+                    "retry_after_seconds": retry_after_seconds,
+                    "message": format!("Wait {retry_after_seconds} seconds before starting another backup."),
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let started = guard.started().to_string();
+    crate::backup::spawn_backup(app.clone(), guard, dest);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "status": "running",
+            "started": started,
+            "destination": dest_str,
         })),
     )
         .into_response()
@@ -2984,8 +3178,50 @@ pub async fn put_setting(
     };
 
     if !app.settings.is_embedding_key(&key) {
+        if key == "backup.destination" && app.store.is_some() {
+            let checked = match app.settings.preflight_write(&key, Some(value), b.get("by"), b.get("base_rev")) {
+                Ok(c) => c,
+                Err(r) => return settings_refused(&app, &key, r),
+            };
+            if let Some(dest_str) = checked.as_ref().and_then(|v| v.as_str()) {
+                let dest_pb = std::path::PathBuf::from(dest_str);
+                let store_id = app.backup.store_id().to_string();
+                let claim_res = tokio::task::spawn_blocking(move || {
+                    crate::backup::claim_destination_for_store(&dest_pb, &store_id)
+                })
+                .await;
+                match claim_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": e.code.as_str(),
+                                "code": e.code.as_str(),
+                                "message": e.message,
+                                "detail": { "key": key },
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Err(_) => {
+                        return err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "backup_failed",
+                            "could not verify the backup folder",
+                            json!({ "key": key }),
+                        );
+                    }
+                }
+            }
+        }
         return match app.settings.write(&key, Some(value), b.get("by"), b.get("base_rev")) {
-            Ok(v) => Json(v).into_response(),
+            Ok(v) => {
+                if key == "backup.destination" {
+                    crate::backup::spawn_destination_probe(app.clone());
+                }
+                Json(v).into_response()
+            }
             Err(r) => settings_refused(&app, &key, r),
         };
     }
@@ -3059,21 +3295,18 @@ pub async fn put_setting(
             if let Some(new_w) = target_width {
                 if let Some(st) = &app.store {
                     if st.is_table_bucket() {
-                        let live_widths = match store::read_embedding_widths(st).await {
-                            Ok(w) => w,
-                            Err(e) => return store_error(e),
-                        };
-                        let current_w = live_widths.get(&app.cfg.embedding_type).copied().map(|w| w as usize);
-                        if current_w != Some(new_w) {
-                            // Pause and drain any active Memory Builder / hot_buffer-writing jobs
-                            // before flushing, snapshotting, dropping, and recreating vector tables.
-                            let drain_timeout = std::time::Duration::from_millis(
-                                std::env::var("DT_REDIM_DRAIN_TIMEOUT_MS")
-                                    .ok()
-                                    .and_then(|v| v.trim().parse::<u64>().ok())
-                                    .filter(|ms| *ms >= 50)
-                                    .unwrap_or(15_000),
-                            );
+                        let drain_timeout = std::time::Duration::from_millis(
+                            std::env::var("DT_REDIM_DRAIN_TIMEOUT_MS")
+                                .ok()
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                                .filter(|ms| *ms >= 50)
+                                .unwrap_or(15_000),
+                        );
+                        // If a redimension backup file is present from a prior interrupted attempt,
+                        // recover or discard it BEFORE reading widths or flushing so neither a
+                        // partial drop nor a post-redeclare crash leaves rows stranded or blocks retry.
+                        let backup_file = app.cfg.redim_backup_file();
+                        if backup_file.exists() {
                             match app.queue.pause_and_drain_for_redim(drain_timeout).await {
                                 Ok(guard) => {
                                     _redim_guard = Some(guard);
@@ -3083,11 +3316,55 @@ pub async fn put_setting(
                                         StatusCode::CONFLICT,
                                         "writers_busy",
                                         &format!(
-                                            "cannot change embedding width while Memory Builder jobs are still running ({}); wait for them to finish and retry",
+                                            "cannot recover pending redimension backup while Memory Builder jobs are still running ({}); wait for them to finish and retry",
                                             active.join(", ")
                                         ),
                                         json!({ "key": key, "active_jobs": active }),
                                     );
+                                }
+                            }
+                            match store::recover_redimension_backup(st, &backup_file).await {
+                                Ok(replayed) => {
+                                    if replayed > 0 {
+                                        println!(
+                                            "store :: recovered {} hot_buffer row(s) from pending redimension backup before width check",
+                                            replayed
+                                        );
+                                        restored_buffer_rows = restored_buffer_rows.saturating_add(replayed);
+                                        app.map.clear().await;
+                                        app.express_cache.lock().unwrap().clear();
+                                    }
+                                }
+                                Err(e) => return store_error(e),
+                            }
+                        }
+
+                        let live_widths = match store::read_embedding_widths(st).await {
+                            Ok(w) => w,
+                            Err(e) => return store_error(e),
+                        };
+                        let current_w = live_widths.get(&app.cfg.embedding_type).copied().map(|w| w as usize);
+                        if current_w == Some(new_w) {
+                            app.vector_tables_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                        } else {
+                            // Pause and drain any active Memory Builder / hot_buffer-writing jobs
+                            // before flushing, snapshotting, dropping, and recreating vector tables.
+                            if _redim_guard.is_none() {
+                                match app.queue.pause_and_drain_for_redim(drain_timeout).await {
+                                    Ok(guard) => {
+                                        _redim_guard = Some(guard);
+                                    }
+                                    Err(active) => {
+                                        return err(
+                                            StatusCode::CONFLICT,
+                                            "writers_busy",
+                                            &format!(
+                                                "cannot change embedding width while Memory Builder jobs are still running ({}); wait for them to finish and retry",
+                                                active.join(", ")
+                                            ),
+                                            json!({ "key": key, "active_jobs": active }),
+                                        );
+                                    }
                                 }
                             }
                             // Flush any ready instances to home tables before dropping hot_buffer on W1 -> W2.
@@ -3101,7 +3378,7 @@ pub async fn put_setting(
                                 st,
                                 &app.cfg.embedding_type,
                                 new_w as i32,
-                                &app.cfg.redim_backup_file(),
+                                &backup_file,
                             )
                             .await
                             {
@@ -3111,7 +3388,7 @@ pub async fn put_setting(
                                         rep.label, current_w, rep.new_width, rep.restored_buffer_rows, rep.seeded_map_rows
                                     );
                                     redimensioned = true;
-                                    restored_buffer_rows = rep.restored_buffer_rows;
+                                    restored_buffer_rows = restored_buffer_rows.saturating_add(rep.restored_buffer_rows);
                                     seeded_map_rows = rep.seeded_map_rows;
                                 }
                                 Err(e) => return store_error(e),
@@ -3171,7 +3448,12 @@ pub async fn delete_setting(
         Err(why) => return err(StatusCode::BAD_REQUEST, "bad_value", &why, json!({ "key": key })),
     };
     match app.settings.write(&key, None, b.get("by"), b.get("base_rev")) {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            if key == "backup.destination" {
+                crate::backup::spawn_destination_probe(app.clone());
+            }
+            Json(v).into_response()
+        }
         Err(r) => settings_refused(&app, &key, r),
     }
 }

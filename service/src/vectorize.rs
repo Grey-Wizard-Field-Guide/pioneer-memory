@@ -31,6 +31,18 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Texts embedded per HTTP call.
 pub const BATCH: usize = 16;
 
+/// Embedded Source-B rows accumulated before a single `hot_buffer` `write_instances()` commit.
+/// Batching 512 rows per append (instead of 16) cuts staging version/fragment churn 32x during
+/// model-switch bulk re-embedding while keeping `ONE_AT_A_TIME` lock holds strictly brief.
+pub const SOURCE_B_COMMIT_BATCH: usize = 512;
+
+/// Maximum Source-B nodes vectorized per sweep before yielding to `maintain_with` (flush).
+/// 8,192 nodes/flush = 16 `hot_buffer` commits per flush (~18 flushes for 144k nodes = ~35 min).
+pub const SOURCE_B_FLUSH_CHUNK: usize = 8_192;
+
+/// Maximum `vectorize (8,192) -> flush` cycles executed in one bulk re-embed drain call.
+pub const MAX_BULK_DRAIN_CYCLES: usize = 64;
+
 /// Exponential backoff delays between retry attempts (4 total tries: 0ms, 500ms, 2000ms, 5000ms).
 pub const DEFAULT_BACKOFF_MS: [u64; 3] = [500, 2000, 5000];
 
@@ -234,6 +246,61 @@ pub async fn run_live(app: &crate::App) -> SweepReport {
         &backoff,
     )
     .await
+}
+
+/// Summary of a chunked `vectorize (8,192) -> flush` bulk re-embed drain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BulkDrainReport {
+    pub cycles: u64,
+    pub total_embedded: u64,
+    pub total_calls: u64,
+    pub finished: bool,
+    pub indexes_created: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Chunked bulk re-embed drain (`vectorize (8,192) -> flush` loop + final `ensure_indexes_and_pin`).
+/// Runs only while a `state/reembed.json` job for the primary embedding label is pending; stops
+/// cleanly when complete, on any error, or if an explicit low call cap stops further progress.
+pub async fn drain_reembed_live(app: &std::sync::Arc<crate::App>) -> BulkDrainReport {
+    let mut out = BulkDrainReport::default();
+    let label = app.cfg.embedding_type.clone();
+    for _ in 0..MAX_BULK_DRAIN_CYCLES {
+        let pending = reembed::pending(&app.cfg.state_dir);
+        if !pending.iter().any(|j| j.label == label) {
+            out.finished = true;
+            break;
+        }
+        let rep = run_live(app).await;
+        out.cycles += 1;
+        out.total_embedded += rep.source_b_embedded;
+        out.total_calls += rep.calls;
+        if let Some(e) = rep.error {
+            out.error = Some(e);
+            break;
+        }
+        if rep.busy || rep.skipped_reason.is_some() {
+            break;
+        }
+        if rep.source_b_embedded > 0 || rep.source_a_embedded > 0 {
+            if let Err(e) = crate::maintain::maintain_with(app).await {
+                out.error = Some(format!("bulk drain flush: {e}"));
+                break;
+            }
+        }
+        if rep.reembed_finished {
+            out.finished = true;
+            match crate::maintain::ensure_indexes_and_pin(app).await {
+                Ok(idx) => out.indexes_created = idx.created,
+                Err(e) => eprintln!("vectorize :: bulk drain ensure_indexes_and_pin failed: {e}"),
+            }
+            break;
+        }
+        if rep.source_b_embedded == 0 {
+            break;
+        }
+    }
+    out
 }
 
 /// Core Stage 2 sweeper: processes Source A (unvectorized `hot_buffer` rows) and Source B (pending
@@ -472,12 +539,19 @@ pub async fn run_sweep(
         if cap.is_some_and(|c| report.calls >= c) {
             break;
         }
-        let room = cap
+        let chunk_remaining = SOURCE_B_FLUSH_CHUNK.saturating_sub(session_done as usize);
+        if chunk_remaining == 0 {
+            break;
+        }
+        let cap_room = cap
             .map(|c| ((c.saturating_sub(report.calls)) as usize).saturating_mul(BATCH))
-            .unwrap_or(BATCH * 8)
-            .clamp(BATCH, BATCH * 8);
-        // Over-fetch slightly to skip nodes already vectorized in hot_buffer.
-        let fetch_limit = room.saturating_add(already_vectorized_in_buffer.len()).min(BATCH * 32);
+            .unwrap_or(chunk_remaining);
+        let room = cap_room.min(chunk_remaining);
+        if room == 0 {
+            break;
+        }
+        // Fetch enough stale rows to skip any already waiting in hot_buffer (no 512-node clamp).
+        let fetch_limit = room.saturating_add(already_vectorized_in_buffer.len());
         let stale = match store.not_current_vectors(primary_label, fetch_limit).await {
             Ok(s) => s,
             Err(e) => {
@@ -525,7 +599,11 @@ pub async fn run_sweep(
         }
 
         let mut progressed = false;
-        for chunk in source_b.chunks(BATCH) {
+        let mut pending_commit: Vec<(&SourceBItem, Instance)> = Vec::with_capacity(SOURCE_B_COMMIT_BATCH);
+
+        let chunks: Vec<&[SourceBItem]> = source_b.chunks(BATCH).collect();
+        let total_chunks = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             if cap.is_some_and(|c| report.calls >= c) {
                 break;
             }
@@ -542,7 +620,6 @@ pub async fn run_sweep(
                 }
             };
 
-            let mut prepared: Vec<(&SourceBItem, Instance)> = Vec::with_capacity(chunk.len());
             for (it, v) in chunk.iter().zip(vecs.into_iter()) {
                 let mut vectors = BTreeMap::new();
                 vectors.insert(
@@ -569,55 +646,108 @@ pub async fn run_sweep(
                         writer: "service/vectorize".into(),
                     },
                 };
-                prepared.push((it, inst));
+                pending_commit.push((it, inst));
             }
 
-            let node_ids: Vec<String> = prepared.iter().map(|(it, _)| it.node_id.clone()).collect();
-            let _guard = commit_lock.lock().await;
-            let fresh_rows = match store.buffer_rows_for(&node_ids).await {
-                Ok(r) => r,
-                Err(e) => {
-                    report.error = Some(format!("pre-commit buffer re-read (Source B): {e}"));
-                    break;
-                }
-            };
-            let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
-            for r in &fresh_rows {
-                latest_by_node
-                    .entry(r.node_id.clone())
-                    .and_modify(|cur| {
-                        if r.id > *cur {
-                            *cur = r.id.clone();
-                        }
-                    })
-                    .or_insert_with(|| r.id.clone());
-            }
-            let mut to_write: Vec<Instance> = Vec::with_capacity(prepared.len());
-            for (it, inst) in prepared {
-                let raced = match (latest_by_node.get(&it.node_id), &it.snapshot_max_id) {
-                    (None, None) => false,
-                    (Some(cur), Some(snap)) => cur > snap,
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                };
-                if raced {
-                    report.skipped_raced += 1;
-                } else {
-                    already_vectorized_in_buffer.insert(it.node_id.clone());
-                    to_write.push(inst);
-                }
-            }
-            if !to_write.is_empty() {
-                match store.write_instances(&to_write).await {
-                    Ok(_) => {
-                        let n = to_write.len() as u64;
-                        report.source_b_embedded += n;
-                        session_done += n;
-                        progressed = true;
-                    }
+            let is_last = idx + 1 == total_chunks || cap.is_some_and(|c| report.calls >= c);
+            if pending_commit.len() >= SOURCE_B_COMMIT_BATCH || is_last {
+                let batch_to_commit = std::mem::take(&mut pending_commit);
+                let node_ids: Vec<String> = batch_to_commit.iter().map(|(it, _)| it.node_id.clone()).collect();
+                let _guard = commit_lock.lock().await;
+                let fresh_rows = match store.buffer_rows_for(&node_ids).await {
+                    Ok(r) => r,
                     Err(e) => {
-                        report.error = Some(format!("writing vectorized Source B rows: {e}"));
+                        report.error = Some(format!("pre-commit buffer re-read (Source B): {e}"));
                         break;
+                    }
+                };
+                let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
+                for r in &fresh_rows {
+                    latest_by_node
+                        .entry(r.node_id.clone())
+                        .and_modify(|cur| {
+                            if r.id > *cur {
+                                *cur = r.id.clone();
+                            }
+                        })
+                        .or_insert_with(|| r.id.clone());
+                }
+                let mut to_write: Vec<Instance> = Vec::with_capacity(batch_to_commit.len());
+                for (it, inst) in batch_to_commit {
+                    let raced = match (latest_by_node.get(&it.node_id), &it.snapshot_max_id) {
+                        (None, None) => false,
+                        (Some(cur), Some(snap)) => cur > snap,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                    };
+                    if raced {
+                        report.skipped_raced += 1;
+                    } else {
+                        already_vectorized_in_buffer.insert(it.node_id.clone());
+                        to_write.push(inst);
+                    }
+                }
+                if !to_write.is_empty() {
+                    match store.write_instances(&to_write).await {
+                        Ok(_) => {
+                            let n = to_write.len() as u64;
+                            report.source_b_embedded += n;
+                            session_done += n;
+                            progressed = true;
+                        }
+                        Err(e) => {
+                            report.error = Some(format!("writing vectorized Source B rows: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Flush any embedded rows accumulated before an early error or cap stop.
+        if !pending_commit.is_empty() {
+            let batch_to_commit = std::mem::take(&mut pending_commit);
+            let node_ids: Vec<String> = batch_to_commit.iter().map(|(it, _)| it.node_id.clone()).collect();
+            let _guard = commit_lock.lock().await;
+            if let Ok(fresh_rows) = store.buffer_rows_for(&node_ids).await {
+                let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
+                for r in &fresh_rows {
+                    latest_by_node
+                        .entry(r.node_id.clone())
+                        .and_modify(|cur| {
+                            if r.id > *cur {
+                                *cur = r.id.clone();
+                            }
+                        })
+                        .or_insert_with(|| r.id.clone());
+                }
+                let mut to_write: Vec<Instance> = Vec::with_capacity(batch_to_commit.len());
+                for (it, inst) in batch_to_commit {
+                    let raced = match (latest_by_node.get(&it.node_id), &it.snapshot_max_id) {
+                        (None, None) => false,
+                        (Some(cur), Some(snap)) => cur > snap,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                    };
+                    if raced {
+                        report.skipped_raced += 1;
+                    } else {
+                        already_vectorized_in_buffer.insert(it.node_id.clone());
+                        to_write.push(inst);
+                    }
+                }
+                if !to_write.is_empty() {
+                    match store.write_instances(&to_write).await {
+                        Ok(_) => {
+                            let n = to_write.len() as u64;
+                            report.source_b_embedded += n;
+                            session_done += n;
+                            progressed = true;
+                        }
+                        Err(e) => {
+                            if report.error.is_none() {
+                                report.error = Some(format!("writing vectorized Source B rows: {e}"));
+                            }
+                        }
                     }
                 }
             }
@@ -783,6 +913,7 @@ mod tests {
         live_nodes: Mutex<Vec<LiveNode>>,
         stale: Mutex<Vec<StaleVector>>,
         writes: Mutex<Vec<Instance>>,
+        write_calls: Mutex<usize>,
         seq: Mutex<u64>,
     }
 
@@ -860,6 +991,7 @@ mod tests {
             Box::pin(async move { Ok(rows) })
         }
         fn write_instances(&self, instances: &[Instance]) -> BoxFut<'_, Result<Vec<InstanceId>, String>> {
+            *self.write_calls.lock().unwrap() += 1;
             let mut ids = Vec::with_capacity(instances.len());
             let mut buf = self.buffer.lock().unwrap();
             let mut writes = self.writes.lock().unwrap();
@@ -1099,5 +1231,59 @@ mod tests {
         assert_eq!(rep2.source_b_embedded, 0);
         assert_eq!(*calls.lock().unwrap(), 1, "unflushed Source B row must NOT be re-embedded");
         assert!(!reembed::pending(dir.path()).is_empty(), "reembed.json persists until flushed home");
+    }
+
+    #[tokio::test]
+    async fn source_b_batches_commits_to_512_rows_and_breaks_past_legacy_512_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FakeStore::default();
+        reembed::enqueue(
+            dir.path(),
+            reembed::Job {
+                label: "embedder".into(),
+                setup: "s2".into(),
+                model: "m2".into(),
+                from_model: "m1".into(),
+                since: "2026-12-01T00:00:00Z".into(),
+                done: 0,
+            },
+        )
+        .unwrap();
+
+        let total = 1_050usize;
+        for i in 0..total {
+            let id = format!("block:b{i}");
+            let inst = beat_instance(&id, i as i64, &format!("beat text {i}"), vec![]);
+            store.live_nodes.lock().unwrap().push(LiveNode {
+                node: inst.node.clone(),
+                object_kind: inst.object_kind,
+                status: Status::Passing,
+                block: inst.block.clone(),
+                source: Source::Home,
+            });
+            store.stale.lock().unwrap().push(StaleVector {
+                node_id: id,
+                category: "object".into(),
+                object_kind: Some(ObjectKind::Beat),
+                modality: Modality::Text,
+            });
+        }
+
+        let lock = tokio::sync::Mutex::new(());
+        let calls = Arc::new(Mutex::new(0));
+        let emb = CountingEmbedder {
+            calls: calls.clone(),
+            lock_to_probe: None,
+            lock_was_free: Arc::new(AtomicBool::new(false)),
+            inject_race: None,
+        };
+
+        let rep = run_sweep(dir.path(), &store, &emb, "embedder", "s2", None, &lock, &[]).await;
+        assert_eq!(rep.source_b_embedded, total as u64, "breaks past legacy 512-node clamp in one sweep");
+        assert_eq!(
+            *store.write_calls.lock().unwrap(),
+            3,
+            "1,050 rows MUST batch into 3 hot_buffer commits (512 + 512 + 26), NOT 66"
+        );
     }
 }

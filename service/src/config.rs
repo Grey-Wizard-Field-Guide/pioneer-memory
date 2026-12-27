@@ -69,6 +69,9 @@ pub struct Config {
     /// `DT_WORKER_ADMIN`: the SeaweedFS admin the worker is told through after a flush that landed rows
     /// (`http://127.0.0.1:<port>`). Unset: the worker is not told, and the maintenance report says so.
     pub worker_admin: Option<String>,
+    /// `DT_SEAWEEDFS_MASTER`: optional loopback SeaweedFS master URL (e.g. `http://127.0.0.1:9333`)
+    /// for read-only volume garbage monitoring inside product-native `storage_health`.
+    pub seaweedfs_master: Option<String>,
     /// `DT_FLUSH_PROJECTS` (`on`/`true`/`1`), else off: after its own flush the maintenance pass flushes every
     /// `project-…` table bucket on the store's server. On for the dev store only, so no two
     /// services ever flush the same project.
@@ -288,6 +291,13 @@ impl Config {
             ),
             embedding_type: env("DT_EMBEDDING_TYPE").unwrap_or_else(|| DEFAULT_EMBEDDING_TYPE.to_string()),
             worker_admin: env("DT_WORKER_ADMIN").map(|v| v.trim().trim_end_matches('/').to_string()),
+            seaweedfs_master: env("DT_SEAWEEDFS_MASTER")
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .or_else(|| {
+                    // Shipped single-machine customer installs run SeaweedFS master on loopback :9333
+                    // whenever DT_WORKER_ADMIN is configured; probe fails gracefully to None if unreachable.
+                    env("DT_WORKER_ADMIN").map(|_| "http://127.0.0.1:9333".to_string())
+                }),
             flush_projects: matches!(
                 env("DT_FLUSH_PROJECTS").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
                 Some("on" | "true" | "1" | "yes")

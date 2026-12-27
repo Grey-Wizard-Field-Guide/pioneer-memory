@@ -100,7 +100,7 @@ async fn the_list_has_a_key_per_task_type_and_the_store_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let c = client_over(app_without_store(tmp.path()).await).await;
     let v = c.expect("GET", "/settings", None, 200).await;
-    assert_eq!(v["list"], 1);
+    assert_eq!(v["list"], 2);
     assert_eq!(v["rev"], 0, "a fresh store has made no change");
     let keys: Vec<&str> = v["settings"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
     for k in [
@@ -113,6 +113,10 @@ async fn the_list_has_a_key_per_task_type_and_the_store_keys() {
         "store.nightly_poke_max",
         "store.pass.every",
         "store.pass.nightly_hour",
+        "backup.destination",
+        "backup.schedule",
+        "backup.retention_daily",
+        "backup.retention_weekly",
     ] {
         assert!(keys.contains(&k), "{k} is in the list: {keys:?}");
     }
@@ -204,7 +208,7 @@ async fn a_key_not_in_the_list_is_404_no_setting() {
     ] {
         let v = c.expect(m, "/settings/appearance.ui_px", body.clone(), 404).await;
         assert_eq!(v["error"], "no_setting", "{m}: {v}");
-        assert_eq!(v["detail"]["list"], 1, "names the list version: {v}");
+        assert_eq!(v["detail"]["list"], 2, "names the list version: {v}");
         let v = c.expect(m, "/settings/models.dictation", body, 404).await;
         assert_eq!(v["error"], "no_setting", "dictation is the Gateway Service's: {v}");
     }
@@ -378,7 +382,7 @@ async fn the_change_stream_starts_with_all_then_one_setting_per_change() {
 
     let (ev, all) = next_event(&mut r, &mut buf).await;
     assert_eq!(ev, "all");
-    assert_eq!(all["list"], 1);
+    assert_eq!(all["list"], 2);
     assert_eq!(all["rev"], 1);
     assert_eq!(all["settings"]["store.nightly_poke_max"]["value"], 1);
 

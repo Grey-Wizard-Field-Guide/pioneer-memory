@@ -150,6 +150,27 @@ pub async fn flush_project(
     let cfg = project_config(base, bucket)?;
     let store = Store::open(&cfg).await?;
     let report = flush(&store, &FlushOptions::default()).await?;
+    if report.stopped_after.is_none() && report.flush_id.is_none() {
+        if let Err(e) = crate::record_version_pin(&store).await {
+            eprintln!("project {bucket} :: record_version_pin failed: {e}");
+        }
+    }
+    if let Ok(tables) = catalog_list_tables(&cfg, bucket, PROJECT_NAMESPACE).await {
+        const PROJECT_HISTORY_KEEP_HOURS: i64 = 24;
+        for table in tables {
+            if let Err(e) = store.prune_history(&table, PROJECT_HISTORY_KEEP_HOURS).await {
+                eprintln!("project {bucket} :: {table} prune_history failed: {e}");
+            }
+            let min_age = if matches!(table.as_str(), crate::HOT_BUFFER | crate::EDGE_REMOVALS) {
+                crate::ORPHAN_TRANSIENT_MIN_AGE_HOURS
+            } else {
+                crate::ORPHAN_MIN_AGE_HOURS
+            };
+            if let Err(e) = store.sweep_aged_orphans(&table, min_age).await {
+                eprintln!("project {bucket} :: {table} sweep_aged_orphans failed: {e}");
+            }
+        }
+    }
     let worker = match admin {
         Some(a) if landed_any(&report) => {
             Some(tell_worker(a, &[WorkerJob::Compact, WorkerJob::OptimizeIndices]).await.map_err(|e| e.to_string()))

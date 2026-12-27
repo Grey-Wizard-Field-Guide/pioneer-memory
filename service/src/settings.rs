@@ -31,6 +31,10 @@ const RESERVED_KEY_PREFIXES: [&str; 2] = ["PIONEER_", "S3_"];
 enum Kind {
     /// A whole number within `min`/`max`; `also` lists words accepted beside a number; `nullable` takes null.
     Integer { min: Option<i64>, max: Option<i64>, also: Vec<String>, nullable: bool },
+    /// One of a fixed set of string choices.
+    Choice { choices: Vec<String> },
+    /// A validated backup destination folder path (or `null` when unset).
+    Path { nullable: bool },
     /// `{ protocol, url, model, key_env }`; for an embedding task type (`is_embedding = true`),
     /// `width` (`1..=65536`, optional default from the roles file) and `normalize` may be given.
     ModelService { is_embedding: bool, default_width: Option<i64> },
@@ -87,6 +91,7 @@ pub struct Settings {
     list: u64,
     entries: BTreeMap<String, Entry>,
     file: PathBuf,
+    path_ctx: crate::backup::PathContext,
     stored: Mutex<Stored>,
     tx: broadcast::Sender<String>,
 }
@@ -95,6 +100,19 @@ impl Settings {
     /// Read the list (`list_file` and the roles file) and the values kept in `file`. A list that does
     /// not read, or a default or suggestion that its own key would refuse, stops the open, naming why.
     pub fn open(list_file: &Path, roles_file: &Path, file: &Path) -> Result<Settings, String> {
+        let state_dir = file.parent().map(Path::to_path_buf);
+        let spike_dir = list_file.parent().and_then(Path::parent).map(Path::to_path_buf);
+        let ctx = crate::backup::PathContext::from_env(state_dir, spike_dir, None);
+        Self::open_with_path_context(list_file, roles_file, file, ctx)
+    }
+
+    /// Like [`Settings::open`], with an explicit [`crate::backup::PathContext`] for `backup.destination` validation.
+    pub fn open_with_path_context(
+        list_file: &Path,
+        roles_file: &Path,
+        file: &Path,
+        path_ctx: crate::backup::PathContext,
+    ) -> Result<Settings, String> {
         let at = |e: &dyn std::fmt::Display| format!("the settings list {}: {e}", list_file.display());
         let text = std::fs::read_to_string(list_file).map_err(|e| at(&e))?;
         let doc: toml::Table = text.parse().map_err(|e| at(&e))?;
@@ -139,7 +157,7 @@ impl Settings {
                         Some(Value::Bool(b)) => b,
                         _ => return Err(at(&format!("the suggestion for {key} needs `billed = true` or `false`"))),
                     };
-                    let checked = check(&key, &kind, &s).map_err(|e| at(&format!("the suggestion for {e}")))?;
+                    let checked = check(&key, &kind, &s, &path_ctx).map_err(|e| at(&format!("the suggestion for {e}")))?;
                     let mut offered = checked.clone();
                     offered["billed"] = Value::Bool(billed);
                     // An unbilled suggestion connects at once; a billed one waits to be turned on.
@@ -149,29 +167,50 @@ impl Settings {
             entries.insert(key, Entry { kind, default, suggestion });
         }
 
-        // store.*: as the list file gives them.
-        let store = doc.get("store").and_then(|v| v.as_table()).cloned().unwrap_or_default();
-        for (key, spec) in &store {
-            if !key.starts_with("store.") {
-                return Err(at(&format!("[store.\"{key}\"]: a store setting's key starts `store.`")));
+        // store.* and backup.*: as the list file gives them.
+        for (section, prefix) in [("store", "store."), ("backup", "backup.")] {
+            let tbl = doc.get(section).and_then(|v| v.as_table()).cloned().unwrap_or_default();
+            for (key, spec) in &tbl {
+                if !key.starts_with(prefix) {
+                    return Err(at(&format!("[{section}.\"{key}\"]: key must start `{prefix}`")));
+                }
+                let spec = spec.as_table().ok_or_else(|| at(&format!("{key} must be a table")))?;
+                let kind = match spec.get("type").and_then(|v| v.as_str()) {
+                    Some("integer") => Kind::Integer {
+                        min: spec.get("min").and_then(|v| v.as_integer()),
+                        max: spec.get("max").and_then(|v| v.as_integer()),
+                        also: spec
+                            .get("also")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                        nullable: spec.get("nullable").and_then(|v| v.as_bool()).unwrap_or(false),
+                    },
+                    Some("choice") => {
+                        let choices: Vec<String> = spec
+                            .get("choices")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        if choices.is_empty() {
+                            return Err(at(&format!("{key} has type `choice` with no `choices`")));
+                        }
+                        Kind::Choice { choices }
+                    }
+                    Some("path") => Kind::Path {
+                        nullable: spec.get("nullable").and_then(|v| v.as_bool()).unwrap_or(false),
+                    },
+                    other => {
+                        return Err(at(&format!(
+                            "{key} has type {other:?}; the store's list knows `integer`, `choice`, and `path`"
+                        )))
+                    }
+                };
+                let default = spec.get("default").map(toml_to_json).unwrap_or(Value::Null);
+                let default = check(key, &kind, &default, &path_ctx)
+                    .map_err(|e| at(&format!("the default of {e}")))?;
+                entries.insert(key.clone(), Entry { kind, default, suggestion: None });
             }
-            let spec = spec.as_table().ok_or_else(|| at(&format!("{key} must be a table")))?;
-            let kind = match spec.get("type").and_then(|v| v.as_str()) {
-                Some("integer") => Kind::Integer {
-                    min: spec.get("min").and_then(|v| v.as_integer()),
-                    max: spec.get("max").and_then(|v| v.as_integer()),
-                    also: spec
-                        .get("also")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|w| w.as_str().map(String::from)).collect())
-                        .unwrap_or_default(),
-                    nullable: spec.get("nullable").and_then(|v| v.as_bool()).unwrap_or(false),
-                },
-                other => return Err(at(&format!("{key} has type {other:?}; the store's list knows `integer`"))),
-            };
-            let default = spec.get("default").map(toml_to_json).unwrap_or(Value::Null);
-            let default = check(key, &kind, &default).map_err(|e| at(&format!("the default of {e}")))?;
-            entries.insert(key.clone(), Entry { kind, default, suggestion: None });
         }
 
         let stored = match std::fs::read_to_string(file) {
@@ -181,7 +220,7 @@ impl Settings {
             Err(e) => return Err(format!("the settings file {}: {e}", file.display())),
         };
         let (tx, _) = broadcast::channel(256);
-        Ok(Settings { list, entries, file: file.to_path_buf(), stored: Mutex::new(stored), tx })
+        Ok(Settings { list, entries, file: file.to_path_buf(), path_ctx, stored: Mutex::new(stored), tx })
     }
 
     /// The list's version.
@@ -253,7 +292,7 @@ impl Settings {
             Refused::BadValue("a write carries base_rev, the rev the writer last read".to_string())
         })?;
         let checked = match value {
-            Some(v) => Some(check(key, &entry.kind, v).map_err(Refused::BadValue)?),
+            Some(v) => Some(check(key, &entry.kind, v, &self.path_ctx).map_err(Refused::BadValue)?),
             None => None,
         };
         let stored = self.stored.lock().unwrap();
@@ -306,7 +345,7 @@ impl Settings {
             Refused::BadValue("a write carries base_rev, the rev the writer last read".to_string())
         })?;
         let checked = match value {
-            Some(v) => Some(check(key, &entry.kind, v).map_err(Refused::BadValue)?),
+            Some(v) => Some(check(key, &entry.kind, v, &self.path_ctx).map_err(Refused::BadValue)?),
             None => None,
         };
 
@@ -391,7 +430,8 @@ impl Settings {
                         value["normalize"] = json!(n);
                     }
                 }
-                let value = check(&key, &entry.kind, &value).map_err(|e| format!("the carry-over of {e}"))?;
+                let value = check(&key, &entry.kind, &value, &self.path_ctx)
+                    .map_err(|e| format!("the carry-over of {e}"))?;
                 next.rev += 1;
                 next.values.insert(key.clone(), value.clone());
                 next.changed.insert(key.clone(), Change { rev: next.rev, by: CARRY_OVER.into(), at: now.clone() });
@@ -418,8 +458,33 @@ fn save(file: &Path, stored: &Stored) -> std::io::Result<()> {
 
 /// Check `value` against `key`'s kind; the value to keep, or the reason in plain words. A reason never
 /// repeats a url or key_env the writer sent: either may be a key pasted in the wrong place.
-fn check(key: &str, kind: &Kind, value: &Value) -> Result<Value, String> {
+fn check(key: &str, kind: &Kind, value: &Value, path_ctx: &crate::backup::PathContext) -> Result<Value, String> {
     match kind {
+        Kind::Choice { choices } => {
+            let Some(s) = value.as_str() else {
+                return Err(format!("{key} must be one of {}", choices.join(", ")));
+            };
+            if choices.iter().any(|c| c == s) {
+                Ok(json!(s))
+            } else {
+                Err(format!("{key} is {s}; it must be one of {}", choices.join(", ")))
+            }
+        }
+        Kind::Path { nullable } => {
+            if value.is_null() && *nullable {
+                return Ok(Value::Null);
+            }
+            let Some(raw) = value.as_str() else {
+                return Err(if *nullable {
+                    format!("{key} must be an absolute folder path or null")
+                } else {
+                    format!("{key} must be an absolute folder path")
+                });
+            };
+            let validated = crate::backup::validate_destination(raw, path_ctx)
+                .map_err(|e| format!("{key}: {}", e.message))?;
+            Ok(json!(validated.to_string_lossy()))
+        }
         Kind::Integer { min, max, also, nullable } => {
             if value.is_null() && *nullable {
                 return Ok(Value::Null);

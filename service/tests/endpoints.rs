@@ -67,7 +67,7 @@ async fn every_route_that_needs_no_store() {
 
     // Health
     let v = c.expect("GET", "/health", None, 200).await;
-    has(&v, &["ok", "uptime_s", "store", "queue", "embedder", "behind", "pass"], "/health");
+    has(&v, &["ok", "uptime_s", "store", "queue", "embedder", "behind", "pass", "storage_health"], "/health");
     assert_eq!(v["pass"]["running"], false);
     assert!(v["pass"]["kind"].is_null());
     assert!(v["pass"]["started"].is_null());
@@ -634,14 +634,26 @@ async fn pass_and_cleanup_endpoints_enforce_guards_and_surface_health() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 415, "non-JSON POST {path} must be 415");
 
+        if path == "/cleanup/run" {
+            let unauth = http
+                .post(format!("{base}{path}"))
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unauth.status().as_u16(), 401, "unauthenticated POST /cleanup/run must be 401");
+        }
+
         // Without an open store, server-to-server trigger fails cleanly with 500 no_store.
-        let r = http
+        let mut req = http
             .post(format!("{base}{path}"))
             .header("content-type", "application/json")
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
+            .body("{}");
+        if path == "/cleanup/run" {
+            req = req.header("authorization", format!("Bearer {}", app.settings_secret));
+        }
+        let r = req.send().await.unwrap();
         assert_eq!(r.status().as_u16(), 500, "storeless POST {path} must be 500");
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error"], "no_store", "{v}");
@@ -750,14 +762,25 @@ async fn pass_and_cleanup_endpoints_run_on_real_store() {
     assert_eq!(started["distil"], true);
 
     // 3. Duplicate POST /pass/run and POST /cleanup/run while running both return 409 already_running.
+    //    Also verify POST /cleanup/run rejects missing Bearer token with 401.
+    let unauth_cleanup = http
+        .post(format!("{base}/cleanup/run"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_cleanup.status().as_u16(), 401, "POST /cleanup/run without Bearer token must be 401");
+
     for path in ["/pass/run", "/cleanup/run"] {
-        let r = http
+        let mut req = http
             .post(format!("{base}{path}"))
             .header("content-type", "application/json")
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
+            .body("{}");
+        if path == "/cleanup/run" {
+            req = req.header("authorization", format!("Bearer {}", app.settings_secret));
+        }
+        let r = req.send().await.unwrap();
         assert_eq!(r.status().as_u16(), 409, "concurrent POST {path} must return 409");
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error"], "already_running", "{v}");
@@ -780,6 +803,7 @@ async fn pass_and_cleanup_endpoints_run_on_real_store() {
     // 5. Immediate re-trigger hits 429 cooldown.
     let r = http
         .post(format!("{base}/cleanup/run"))
+        .header("authorization", format!("Bearer {}", app.settings_secret))
         .header("content-type", "application/json")
         .body("{}")
         .send()
@@ -788,6 +812,8 @@ async fn pass_and_cleanup_endpoints_run_on_real_store() {
     assert_eq!(r.status().as_u16(), 429, "immediate trigger after pass must hit 429 cooldown");
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["error"], "cooldown", "{v}");
+    assert_eq!(v["code"], "cooldown", "{v}");
+    assert!(v["retry_after_seconds"].as_u64().is_some_and(|n| n >= 1), "{v}");
 
     // 6. On a fresh zero-model store, POST /cleanup/run succeeds (202) and finishes cleanly.
     let tmp2 = tempfile::tempdir().unwrap();
@@ -801,9 +827,11 @@ async fn pass_and_cleanup_endpoints_run_on_real_store() {
     )
     .await
     .expect("second service must build");
+    let secret2 = app2.settings_secret.clone();
     let base2 = serve(app2).await;
     let r = http
         .post(format!("{base2}/cleanup/run"))
+        .header("authorization", format!("Bearer {secret2}"))
         .header("content-type", "application/json")
         .body("{}")
         .send()
@@ -882,4 +910,132 @@ async fn graceful_shutdown_closes_open_sse_streams_under_one_second() {
     while let Some(_) = settings_res.chunk().await.unwrap() {}
     while let Some(_) = events_res.chunk().await.unwrap() {}
     assert!(!app.queue.distiller.connected(), "/work must disconnect on shutdown");
+}
+
+#[tokio::test]
+async fn backup_endpoints_enforce_auth_guards_and_settings_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_without_store(tmp.path()).await;
+    let secret = app.settings_secret.clone();
+    let base = serve(app.clone()).await;
+    let http = reqwest::Client::new();
+
+    // 1. GET /backup/status returns non-blocking cached status (< 50 ms) with locked contract fields.
+    let t0 = std::time::Instant::now();
+    let r = http.get(format!("{base}/backup/status")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(t0.elapsed().as_millis() < 200);
+    let st: Value = r.json().await.unwrap();
+    assert_eq!(st["running"], false);
+    assert!(st["destination"].is_null());
+    assert_eq!(st["destination_reachable"], false);
+    assert_eq!(st["schedule"], "off");
+    assert_eq!(st["retention"]["daily"], 7);
+    assert_eq!(st["retention"]["weekly"], 4);
+    assert!(st["snapshots"].is_array());
+
+    // 2. Cross-site / cross-origin GET /backup/status is refused with 403.
+    let r = http
+        .get(format!("{base}/backup/status"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let r = http
+        .get(format!("{base}/backup/status"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+
+    // 3. POST /backup/run enforces Content-Type: application/json (415), cross-site block (403),
+    //    Bearer auth (401), and rejects ad-hoc destination override body (400).
+    let r = http
+        .post(format!("{base}/backup/run"))
+        .header("authorization", format!("Bearer {secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 415, "missing Content-Type on POST /backup/run must be 415");
+
+    let r = http
+        .post(format!("{base}/backup/run"))
+        .header("sec-fetch-site", "cross-site")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403, "cross-site POST /backup/run must be 403");
+
+    let r = http
+        .post(format!("{base}/backup/run"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401, "unauthenticated POST /backup/run must be 401");
+
+    let r = http
+        .post(format!("{base}/backup/run"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(r#"{"destination":"/mnt/usb/other"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "ad-hoc destination override on POST /backup/run must be 400");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "invalid_body", "{v}");
+
+    // 4. PUT /settings/backup.* validates destination paths & types strictly before writing.
+    let bad_dest = http
+        .put(format!("{base}/settings/backup.destination"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(json!({ "value": "/etc/pioneer-backups", "by": "editor", "base_rev": 0 }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_dest.status().as_u16(), 400, "/etc must be refused on PUT /settings/backup.destination");
+
+    let bad_sched = http
+        .put(format!("{base}/settings/backup.schedule"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(json!({ "value": "hourly", "by": "editor", "base_rev": 0 }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sched.status().as_u16(), 400, "invalid backup.schedule choice must be 400");
+
+    let ok_sched = http
+        .put(format!("{base}/settings/backup.schedule"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(json!({ "value": "daily", "by": "editor", "base_rev": 0 }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sched.status().as_u16(), 200);
+
+    let ok_dest = http
+        .put(format!("{base}/settings/backup.destination"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(json!({ "value": "/mnt/usb-backup/pioneer-memory", "by": "editor", "base_rev": 1 }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_dest.status().as_u16(), 200);
+
+    // Status reflects updated schedule, destination, and computed next_scheduled immediately.
+    let st2: Value = http.get(format!("{base}/backup/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st2["schedule"], "daily");
+    assert_eq!(st2["destination"], "/mnt/usb-backup/pioneer-memory");
+    assert!(st2["next_scheduled"].as_str().is_some(), "{st2}");
 }

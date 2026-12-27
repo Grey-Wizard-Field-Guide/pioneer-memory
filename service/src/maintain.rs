@@ -67,12 +67,39 @@ pub fn sessions_of(signals: &[AncestorSignal]) -> Vec<String> {
 /// land), since the flush's report counts what landed and does not name it. The rebuild of a tile above
 /// a block is a `narrate` of its session, the stage that builds tiles; one waiting per session is
 /// enough, however many signals name it.
-/// Busy tables whose version history is kept short: nothing reads their old versions, and accumulating versions
-/// slows down maintenance listings. `assets` is included because every read (`asset_meta`, `asset_bytes`,
-/// `hot_buffer.read_assets`) opens its newest version with no version pin. A 6-hour retention window is
-/// longer than any active job so no open version is pruned mid-flight; every other table keeps SeaweedFS's week.
-pub const HISTORY_TABLES: &[&str] = &["jobs", "raw", "session_stats", "assets"];
-pub const HISTORY_KEEP_HOURS: i64 = 6;
+/// All 16 store tables managed under one uniform 24-hour version retention policy.
+/// `maintain.rs` is the sole version-cleanup owner (eliminating split-brain with SeaweedFS's
+/// external worker and guaranteeing every customer table stays bounded even if `weed-worker` stalls).
+pub const HISTORY_TABLES: &[&str] = &[
+    "assets",
+    "digest_run",
+    "edge_removals",
+    "edges",
+    "flush_log",
+    "hot_buffer",
+    "jobs",
+    "narrative_run",
+    "narrative_summary",
+    "node_embedding",
+    "nodes",
+    "parse_error",
+    "raw",
+    "session_cache",
+    "session_stats",
+    "session_summary",
+];
+pub const HISTORY_KEEP_HOURS: i64 = 24;
+
+/// Minimum age (hours) before sweeping unreferenced orphan files for `table`.
+/// Transient staging tables (`hot_buffer`, `edge_removals`) use the 6-hour safety floor;
+/// all other tables use 24 hours. Never `0h`.
+pub fn orphan_min_age_hours(table: &str) -> i64 {
+    if matches!(table, store::HOT_BUFFER | store::EDGE_REMOVALS) {
+        store::ORPHAN_TRANSIENT_MIN_AGE_HOURS
+    } else {
+        store::ORPHAN_MIN_AGE_HOURS
+    }
+}
 
 pub async fn maintain(app: &App) -> Result<FlushReport, Error> {
     maintain_with(app).await.map(|(r, _)| r)
@@ -125,17 +152,52 @@ pub async fn maintain_with(app: &App) -> Result<(FlushReport, Aftermath), Error>
             },
         )
     };
-    // Busy tables keep a short history; graph tables keep SeaweedFS's week.
+    // Advance `flush_log` pin ONLY when vector tables are ready AND flush completed cleanly
+    // (no partial stop), so background compaction/indexing advancing a home table version never
+    // leaves `flush_log` pinning a stale version that `prune_history` would either break or refuse.
+    if app.vector_tables_ready() && report.stopped_after.is_none() && report.flush_id.is_none() {
+        if let Err(e) = store::record_version_pin(store).await {
+            eprintln!("maintain :: record_version_pin: {e}");
+        }
+    }
+
+    // Uniform 24-hour history retention + safe aged-orphan sweep across all 16 tables.
     for table in HISTORY_TABLES {
-        let keep = &HISTORY_KEEP_HOURS;
+        let keep = HISTORY_KEEP_HOURS;
         let t0 = std::time::Instant::now();
-        match store.prune_history(table, *keep).await {
-            Ok((versions, bytes)) => println!(
-                "maintain :: {table}: history older than {keep} h pruned — {versions} versions, {} MB, in {:.1} s",
-                bytes / 1_000_000,
-                t0.elapsed().as_secs_f64()
-            ),
+        match store.prune_history(table, keep).await {
+            Ok((versions, bytes)) => {
+                if versions > 0 || bytes > 0 {
+                    println!(
+                        "maintain :: {table}: history older than {keep} h pruned — {versions} versions, {} MB, in {:.1} s",
+                        bytes / 1_000_000,
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+            }
+            Err(store::Error::Store(m)) if m.starts_with("no table ") || m.contains("was not found") => {
+                // Day-1 zero-model boot before vector/home tables are declared: skip cleanly.
+                continue;
+            }
             Err(e) => eprintln!("maintain :: {table}: {e}"),
+        }
+
+        let min_age = orphan_min_age_hours(table);
+        match store.sweep_aged_orphans(table, min_age).await {
+            Ok(rep) if rep.clock_skew_aborted => {
+                eprintln!("maintain :: {table}: aged-orphan sweep ABORTED (clock skew > +5 min detected)");
+            }
+            Ok(rep) if rep.files_removed > 0 => {
+                println!(
+                    "maintain :: {table}: swept {} aged orphan files ({} MB, min_age={min_age}h{})",
+                    rep.files_removed,
+                    rep.bytes_removed / 1_000_000,
+                    if rep.capped { ", capped at 1000" } else { "" }
+                );
+            }
+            Ok(_) => {}
+            Err(store::Error::Store(m)) if m.starts_with("no table ") || m.contains("was not found") => {}
+            Err(e) => eprintln!("maintain :: {table}: aged-orphan sweep failed: {e}"),
         }
     }
     let mut after = Aftermath { signals: signals.len(), ..Default::default() };
@@ -321,5 +383,20 @@ mod tests {
         assert!(lines[1].contains("project project-b — the flush failed"), "{}", lines[1]);
         let none = report_json(&report(0), &Aftermath::default());
         assert_eq!(none["projects"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn history_policy_covers_all_16_tables_at_24h_with_6h_transient_orphan_floor() {
+        assert_eq!(HISTORY_TABLES.len(), 16);
+        assert_eq!(HISTORY_KEEP_HOURS, 24);
+        let uniq: BTreeSet<&str> = HISTORY_TABLES.iter().copied().collect();
+        assert_eq!(uniq.len(), 16);
+        for home in store::HOME_TABLES {
+            assert!(uniq.contains(home), "missing home table {home}");
+        }
+        assert_eq!(orphan_min_age_hours(store::HOT_BUFFER), 6);
+        assert_eq!(orphan_min_age_hours(store::EDGE_REMOVALS), 6);
+        assert_eq!(orphan_min_age_hours("node_embedding"), 24);
+        assert_eq!(orphan_min_age_hours("raw"), 24);
     }
 }
