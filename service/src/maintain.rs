@@ -135,6 +135,12 @@ pub async fn maintain_with(app: &App) -> Result<(FlushReport, Aftermath), Error>
     let (signals, report) = if app.vector_tables_ready() {
         let signals = store::ready_signals(store).await?;
         let report = store::flush(store, &FlushOptions::default()).await?;
+        let landed_total = report.landed.nodes + report.landed.beats + report.landed.tiles;
+        app.pass.record_flush_outcome(
+            report.left.len() as u64,
+            landed_total,
+            chrono::Utc::now().to_rfc3339(),
+        );
         (signals, report)
     } else {
         (

@@ -2816,7 +2816,12 @@ def cmd_verify(a: argparse.Namespace) -> None:
 
 
 def _prepare_empty_restore_target(target: str) -> None:
-    """Ensure target bucket is empty (accepting a pre-created empty bucket, refusing any existing tables)."""
+    """Ensure target bucket and `$lance` namespace exist and contain no tables.
+
+    SeaweedFS returns 200 `{"tables": []}` for table/list even when the bucket or
+    namespace has not been created yet, so always issue idempotent namespace creates
+    (tolerating 409 for pre-created empty buckets) after verifying no tables exist.
+    """
     t_st, t_body = catalog_call("GET", f"/v1/namespace/{target}${NAMESPACE}/table/list")
     if t_st == 200 and isinstance(t_body, dict):
         existing_tables = t_body.get("tables", [])
@@ -2825,9 +2830,7 @@ def _prepare_empty_restore_target(target: str) -> None:
                 "backup_failed",
                 f"Target bucket {target!r} already contains {len(existing_tables)} table(s). Restore into an empty bucket.",
             )
-        return
 
-    # Bucket or `$lance` namespace does not exist yet: try creating namespaces (tolerating 409 if pre-created).
     for ns in (target, f"{target}${NAMESPACE}"):
         c_st, _ = catalog_call("POST", f"/v1/namespace/{ns}/create")
         if c_st not in (200, 201, 409):

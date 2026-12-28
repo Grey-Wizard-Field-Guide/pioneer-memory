@@ -551,6 +551,20 @@ pub fn ensure_store_id(state_dir: &Path) -> String {
     id
 }
 
+/// Compact, path-free backup health summary surfaced on `GET /health`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BackupHealthSummary {
+    pub configured: bool,
+    pub schedule: String,
+    /// `None` while the async destination probe has not yet completed for the current destination.
+    pub destination_reachable: Option<bool>,
+    pub last_ok: Option<bool>,
+    pub last_finished: Option<String>,
+    /// Newest successful backup timestamp or snapshot date for overdue evaluation (not serialized).
+    #[serde(skip_serializing)]
+    pub newest_backup_ts: Option<String>,
+}
+
 /// Shared non-blocking backup status cache & single-flight runner owned by [`App`].
 pub struct BackupState {
     state_dir: PathBuf,
@@ -605,7 +619,30 @@ impl BackupState {
         }
     }
 
-    /// Stable per-store identity persisted in `STATE_DIR/store-id`.
+    fn pick_newer_backup_ts(a: Option<String>, b: Option<String>) -> Option<String> {
+    fn as_utc(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let t = s.trim();
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+        t.get(..10)
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .and_then(|d| d.and_hms_opt(23, 59, 59))
+            .map(|ndt| ndt.and_utc())
+    }
+    match (a, b) {
+        (Some(x), Some(y)) => match (as_utc(&x), as_utc(&y)) {
+            (Some(tx), Some(ty)) if ty > tx => Some(y),
+            (None, Some(_)) => Some(y),
+            _ => Some(x),
+        },
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Stable per-store identity persisted in `STATE_DIR/store-id`.
     pub fn store_id(&self) -> &str {
         &self.store_id
     }
@@ -617,6 +654,52 @@ impl BackupState {
             .map(|n| n.min(300))
             .unwrap_or(DEFAULT_BACKUP_COOLDOWN_SECS);
         Self::open(state_dir, secs)
+    }
+
+    /// Instant non-blocking `< 1 ms` path-free backup health summary for `GET /health`.
+    pub fn health_summary(&self, settings: &Settings) -> BackupHealthSummary {
+        let destination = settings
+            .value("backup.destination")
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|s| !s.trim().is_empty());
+        let configured = destination.is_some();
+        let schedule = settings
+            .value("backup.schedule")
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "off".to_string());
+
+        let g = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let probe_matches = configured && g.probe.destination == destination;
+        let destination_reachable = if probe_matches { Some(g.probe.reachable) } else { None };
+        let last_ok = g.last.as_ref().map(|l| l.ok);
+        let last_finished = g.last.as_ref().map(|l| l.finished.clone());
+        let today = chrono::Utc::now().date_naive();
+        let newest_snapshot_id = if probe_matches {
+            g.probe
+                .snapshots
+                .iter()
+                .filter(|s| {
+                    s.id.get(..10)
+                        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                        .is_some_and(|d| d <= today)
+                })
+                .map(|s| s.id.as_str())
+                .max()
+                .map(String::from)
+        } else {
+            None
+        };
+        let last_ok_ts = g.last.as_ref().filter(|l| l.ok).map(|l| l.finished.clone());
+        let newest_backup_ts = Self::pick_newer_backup_ts(last_ok_ts, newest_snapshot_id);
+
+        BackupHealthSummary {
+            configured,
+            schedule,
+            destination_reachable,
+            last_ok,
+            last_finished,
+            newest_backup_ts,
+        }
     }
 
     /// Instant non-blocking `< 1 ms` status snapshot for `GET /backup/status`.

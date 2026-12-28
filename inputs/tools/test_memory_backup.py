@@ -459,13 +459,39 @@ def test_scaled_same_fs_free_space_allows_small_laptop_and_blocks_tight_disk(
 def test_prepare_empty_restore_target_accepts_precreated_empty_and_refuses_nonempty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Restore accepts a pre-created empty bucket (installer flow) and refuses one with existing tables."""
-    # Pre-created empty bucket -> accepted with zero create calls.
-    monkeypatch.setattr(mb, "catalog_call", lambda m, p: (200, {"tables": []}))
+    """Restore ensures target namespaces exist even when table/list returns 200 empty, accepts 409 pre-created, and refuses non-empty."""
+    # SeaweedFS returns 200 empty for a non-existent namespace -> still creates both namespaces.
+    seen_create: list[tuple[str, str]] = []
+
+    def _fake_new(m: str, p: str):
+        seen_create.append((m, p))
+        if m == "GET":
+            return (200, {"tables": []})
+        return (200, {})
+
+    monkeypatch.setattr(mb, "catalog_call", _fake_new)
+    mb._prepare_empty_restore_target("restored-bucket-1")
+    assert seen_create == [
+        ("GET", "/v1/namespace/restored-bucket-1$lance/table/list"),
+        ("POST", "/v1/namespace/restored-bucket-1/create"),
+        ("POST", "/v1/namespace/restored-bucket-1$lance/create"),
+    ]
+
+    # Pre-created empty bucket -> create returns 409 Conflict, tolerated.
+    def _fake_precreated(m: str, p: str):
+        if m == "GET":
+            return (200, {"tables": []})
+        return (409, {"error": "already exists"})
+
+    monkeypatch.setattr(mb, "catalog_call", _fake_precreated)
     mb._prepare_empty_restore_target("restored-bucket-1")
 
-    # Bucket with existing tables -> refused.
-    monkeypatch.setattr(mb, "catalog_call", lambda m, p: (200, {"tables": ["restored-bucket-1$lance$raw"]}))
+    # Bucket with existing tables -> refused before any create call.
+    def _fake_nonempty(m: str, p: str):
+        assert m == "GET"
+        return (200, {"tables": ["restored-bucket-1$lance$raw"]})
+
+    monkeypatch.setattr(mb, "catalog_call", _fake_nonempty)
     with pytest.raises(mb.BackupError) as exc:
         mb._prepare_empty_restore_target("restored-bucket-1")
     assert exc.value.code == "backup_failed"

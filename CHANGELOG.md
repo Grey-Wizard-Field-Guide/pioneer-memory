@@ -4,6 +4,21 @@ This repository holds the memory: the services that save your chats, summarize t
 changes are in [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the
 Editor's in [pioneer-gateway](https://github.com/Grey-Wizard-Field-Guide/pioneer-gateway/blob/main/CHANGELOG.md).
 
+## 0.1.2
+
+### Added
+
+- `GET /health` reports an overall status and a plain list of what is
+  wrong, such as a failed or late memory pass, a failed backup, a model
+  that cannot be reached or storage that needs attention.
+
+### Fixed
+
+- `GET /health` said `ok` even when something had failed. `ok` is now
+  true only when there are no warnings or errors.
+- Restoring a backup by hand into storage that did not exist before could
+  fail.
+
 ## 0.1.1
 
 ### Added

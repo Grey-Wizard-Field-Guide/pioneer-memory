@@ -26,6 +26,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod distill;
 pub mod guard;
+pub mod health;
 pub mod intake;
 pub mod maintain;
 pub mod pass;

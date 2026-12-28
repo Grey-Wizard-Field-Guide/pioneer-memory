@@ -46,13 +46,35 @@ pub enum StartBlocked {
     Cooldown { retry_after_s: u64 },
 }
 
+/// In-memory Hot Buffer flush-stall snapshot tracked across completed flushes.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BufferStallState {
+    pub unflushed_left: u64,
+    pub consecutive_stalled_passes: u32,
+    pub first_stalled_at: Option<String>,
+    pub observed_flush: bool,
+}
+
 #[derive(Default)]
 struct PassInner {
     running: bool,
     kind: Option<String>,
     started: Option<String>,
     last: Option<LastRun>,
+    last_pass: Option<LastRun>,
+    last_cleanup: Option<LastRun>,
     last_manual_finished: Option<Instant>,
+    stall: BufferStallState,
+}
+
+/// In-memory pass & Hot Buffer stall snapshot evaluated by `GET /health`.
+#[derive(Clone, Debug, Default)]
+pub struct PassHealthSnapshot {
+    pub running: bool,
+    pub running_started: Option<String>,
+    pub last_pass: Option<LastRun>,
+    pub last_cleanup: Option<LastRun>,
+    pub stall: BufferStallState,
 }
 
 /// Shared single-flight execution state and live status for scheduled passes, `POST /pass/run`,
@@ -112,6 +134,40 @@ impl PassState {
         })
     }
 
+    /// Record the outcome of a completed Hot Buffer flush so `GET /health` can surface
+    /// stalled-buffer warnings and errors without performing additional storage scans.
+    pub fn record_flush_outcome(&self, left_count: u64, landed_total: u64, now_iso: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.stall.observed_flush = true;
+        g.stall.unflushed_left = left_count;
+        if left_count == 0 {
+            g.stall.consecutive_stalled_passes = 0;
+            g.stall.first_stalled_at = None;
+        } else if landed_total > 0 {
+            // Forward progress is landing on this store; reset stall counters so active
+            // in-flight traffic does not accumulate a false stall age.
+            g.stall.consecutive_stalled_passes = 0;
+            g.stall.first_stalled_at = None;
+        } else {
+            if g.stall.first_stalled_at.is_none() {
+                g.stall.first_stalled_at = Some(now_iso);
+            }
+            g.stall.consecutive_stalled_passes = g.stall.consecutive_stalled_passes.saturating_add(1);
+        }
+    }
+
+    /// Snapshot of running state, per-kind last runs, and buffer stall state for health evaluation.
+    pub fn health_snapshot(&self) -> PassHealthSnapshot {
+        let g = self.inner.lock().unwrap();
+        PassHealthSnapshot {
+            running: g.running,
+            running_started: g.started.clone(),
+            last_pass: g.last_pass.clone(),
+            last_cleanup: g.last_cleanup.clone(),
+            stall: g.stall.clone(),
+        }
+    }
+
     /// Snapshot for `GET /health`.
     pub fn health_json(&self) -> Value {
         let g = self.inner.lock().unwrap();
@@ -120,6 +176,8 @@ impl PassState {
             "kind": g.kind,
             "started": g.started,
             "last": g.last,
+            "unflushed_left": g.stall.unflushed_left,
+            "consecutive_stalled_passes": g.stall.consecutive_stalled_passes,
         })
     }
 }
@@ -160,14 +218,20 @@ impl RunGuard {
         g.running = false;
         g.kind = None;
         g.started = None;
-        g.last = Some(LastRun {
+        let run = LastRun {
             kind: self.kind.clone(),
             started: self.started.clone(),
             finished: chrono::Utc::now().to_rfc3339(),
             seconds: self.t0.elapsed().as_secs(),
             ok,
             error,
-        });
+        };
+        if self.kind == "cleanup" {
+            g.last_cleanup = Some(run.clone());
+        } else {
+            g.last_pass = Some(run.clone());
+        }
+        g.last = Some(run);
         if self.manual {
             g.last_manual_finished = Some(Instant::now());
         }

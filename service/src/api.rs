@@ -53,7 +53,13 @@ pub async fn health(State(app): Sh) -> Response {
     };
     let jobs = app.queue.jobs();
     let count = |st: &str| jobs.iter().filter(|j| j.row.status == st).count();
+    let failed_unrecovered = app.queue.failed_unrecovered();
+    let failed_unrecovered_actionable = app.queue.failed_unrecovered_actionable();
     let embedder_ok = app.embedder_ok().await;
+    let embedder_configured = match &app.task_embedder {
+        Some(te) => te.binding().is_some(),
+        None => false,
+    };
     let behind: Vec<Value> = app
         .sessions
         .behind()
@@ -69,9 +75,59 @@ pub async fn health(State(app): Sh) -> Response {
             "error": app.assets_bucket_error,
         })
     });
+    let storage_health_json = app.storage_health.health_json();
+    let storage_status = storage_health_json
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let storage_has_error = storage_health_json
+        .get("error")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    let storage_warning_codes: Vec<String> = storage_health_json
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|w| w.get("code").and_then(|c| c.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pass_snap = app.pass.health_snapshot();
+    let hot_buffer_rows = tables
+        .iter()
+        .find(|t| t.table == store::HOT_BUFFER)
+        .map(|t| t.rows as u64)
+        .unwrap_or(0);
+    let backup_summary = app.backup.health_summary(&app.settings);
+    let uptime_s = app.started.elapsed().as_secs();
+    let eval = crate::health::evaluate_health(&crate::health::HealthInputs {
+        now: chrono::Utc::now(),
+        uptime_s,
+        pass_running: pass_snap.running,
+        pass_running_started: pass_snap.running_started,
+        pass_every_secs: app.cfg.pass_every(&app.settings).value,
+        last_pass: pass_snap.last_pass,
+        last_cleanup: pass_snap.last_cleanup,
+        buffer_stall: pass_snap.stall,
+        hot_buffer_rows,
+        session_count: app.sessions.counts().len(),
+        embedder_configured,
+        embedder_ok,
+        assets_bucket_enabled: app.cfg.s3_assets,
+        assets_bucket_has_error: app.assets_bucket_error.is_some(),
+        storage_status,
+        storage_has_error,
+        storage_warning_codes,
+        queue_failed_unrecovered: failed_unrecovered_actionable,
+        backup: backup_summary.clone(),
+    });
     Json(json!({
-        "ok": true,
-        "uptime_s": app.started.elapsed().as_secs(),
+        "ok": eval.ok,
+        "status": eval.status,
+        "issues": eval.issues,
+        "uptime_s": uptime_s,
         "rss_mb": crate::rss_mb(),
         "store": { "uri": app.store_uri.clone(), "tables": tables },
         "assets_bucket": assets_bucket,
@@ -80,7 +136,7 @@ pub async fn health(State(app): Sh) -> Response {
         "queue": {
             "pending": count("pending"),
             "running": count("running"),
-            "failed": app.queue.failed_unrecovered(),
+            "failed": failed_unrecovered,
         },
         "embedder": { "url": app.embedder.url(), "ok": embedder_ok },
         // The distillation service, and the job it has in hand with its last progress.
@@ -92,7 +148,8 @@ pub async fn health(State(app): Sh) -> Response {
         "behind": behind,
         "sessions_ready": app.sessions.ready(),
         "pass": app.pass.health_json(),
-        "storage_health": app.storage_health.health_json(),
+        "storage_health": storage_health_json,
+        "backup": backup_summary,
     }))
     .into_response()
 }

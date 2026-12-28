@@ -678,6 +678,18 @@ impl Queue {
             .count()
     }
 
+    /// Actionable unrecovered failures for overall health: excludes jobs that stopped
+    /// solely because their required model settings were intentionally left unset.
+    pub fn failed_unrecovered_actionable(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.jobs
+            .iter()
+            .filter(|f| f.row.status == "failed")
+            .filter(|f| !crate::health::is_unset_model_failure(&f.row.detail))
+            .filter(|f| !recovered_by_later_success(f, &st.jobs))
+            .count()
+    }
+
     /// Every job, newest first.
     pub fn jobs(&self) -> Vec<Job> {
         let st = self.state.lock().unwrap();
@@ -3467,5 +3479,66 @@ mod recovered_tests {
         let queued = q.sweep_moved().await;
         assert_eq!(queued, vec!["sess-1".to_string()]);
         assert!(q.jobs().iter().any(|j| j.row.kind == "read" && j.row.session == "sess-1"));
+    }
+
+    #[tokio::test]
+    async fn failed_unrecovered_actionable_ignores_unset_model_stops_but_counts_real_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::from_env();
+        cfg.state_dir = dir.path().to_path_buf();
+        cfg.stages_file = dir.path().join("stages.toml");
+        std::fs::write(
+            &cfg.stages_file,
+            "[stages.narrate]\nsource_kind = \"session\"\ncommand = [\"true\"]\nparallelism = 1\n\
+             [stages.title]\nsource_kind = \"session\"\ncommand = [\"true\"]\nparallelism = 1\n",
+        )
+        .unwrap();
+        cfg.overrides = crate::config::EnvOverrides::quiet();
+        cfg.ensure_dirs().unwrap();
+
+        let q = Queue::open(&cfg, None).await.unwrap();
+        let mk = |id: &str, kind: &str, sess: &str, detail: &str| {
+            let mut j = job(kind, sess, "failed", "");
+            j.row.id = id.into();
+            j.row.started = "2026-01-01T00:00:00Z".into();
+            j.row.finished = "2026-01-01T00:00:05Z".into();
+            j.row.detail = detail.into();
+            j
+        };
+
+        {
+            let mut st = q.state.lock().unwrap();
+            // 6 jobs stopped solely because models are unset -> raw failed=6, actionable=0.
+            for i in 0..5 {
+                st.jobs.push(mk(
+                    &format!("job:unset-n-{i}"),
+                    "narrate",
+                    &format!("sess-{i}"),
+                    "not_connected: models.narrator is not set in the store's settings; models.summarizer is not set in the store's settings",
+                ));
+            }
+            st.jobs.push(mk(
+                "job:unset-t-0",
+                "title",
+                "sess-0",
+                "narrate.NotConnected: llm: [titler] models.titler is not set in the store's settings (not connected)",
+            ));
+        }
+        assert_eq!(q.failed_unrecovered(), 6);
+        assert_eq!(q.failed_unrecovered_actionable(), 0);
+
+        // Adding one real failure and one missing-key failure for a configured model -> actionable=2.
+        {
+            let mut st = q.state.lock().unwrap();
+            st.jobs.push(mk("job:real-1", "narrate", "sess-real", "HTTP 502 Bad Gateway"));
+            st.jobs.push(mk(
+                "job:key-1",
+                "narrate",
+                "sess-key",
+                "not_connected: models.narrator names the key MODEL_KEY_X, which is not set on this machine",
+            ));
+        }
+        assert_eq!(q.failed_unrecovered(), 8);
+        assert_eq!(q.failed_unrecovered_actionable(), 2);
     }
 }

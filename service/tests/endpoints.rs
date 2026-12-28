@@ -1039,3 +1039,124 @@ async fn backup_endpoints_enforce_auth_guards_and_settings_validation() {
     assert_eq!(st2["destination"], "/mnt/usb-backup/pioneer-memory");
     assert!(st2["next_scheduled"].as_str().is_some(), "{st2}");
 }
+#[tokio::test]
+async fn health_endpoint_surfaces_injected_pass_and_buffer_failures_and_clears_on_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_without_store(tmp.path()).await;
+    let base = serve(app.clone()).await;
+    let c = Client { base, http: reqwest::Client::new() };
+
+    // Clean store -> HTTP 200, status "ok", ok true, empty issues[], path-free backup summary.
+    let v = c.expect("GET", "/health", None, 200).await;
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["issues"].as_array().unwrap().len(), 0);
+    assert_eq!(v["backup"]["configured"], false);
+    assert!(v["backup"].get("destination").is_none(), "backup health summary must omit raw paths");
+
+    // Inject a failing hourly pass (with sensitive internal text) + 2 consecutive stalled flushes.
+    app.pass
+        .try_start("pass", false)
+        .unwrap()
+        .finish(false, Some("vectorize_pre: /private/path node \"object:narration:uuid/001\" failed".into()));
+    let ts = chrono::Utc::now().to_rfc3339();
+    app.pass.record_flush_outcome(1256, 0, ts.clone());
+    app.pass.record_flush_outcome(1256, 0, ts.clone());
+
+    let v_err = c.expect("GET", "/health", None, 200).await;
+    assert_eq!(v_err["status"], "error");
+    assert_eq!(v_err["ok"], false);
+    let issues = v_err["issues"].as_array().unwrap();
+    let codes: Vec<&str> = issues.iter().map(|i| i["code"].as_str().unwrap()).collect();
+    assert!(codes.contains(&"pass_failed"), "expected pass_failed in {issues:?}");
+    assert!(codes.contains(&"hot_buffer_stalled"), "expected hot_buffer_stalled in {issues:?}");
+    for issue in issues {
+        let s = issue["summary"].as_str().unwrap();
+        assert!(!s.contains("/private/path"), "summary must not leak raw path: {s}");
+        assert!(!s.contains("uuid"), "summary must not leak internal id: {s}");
+    }
+
+    // Recovery: succeeding pass + drained buffer clears back to green ok.
+    app.pass.try_start("pass", false).unwrap().finish(true, None);
+    app.pass.record_flush_outcome(0, 1256, chrono::Utc::now().to_rfc3339());
+    let v_ok = c.expect("GET", "/health", None, 200).await;
+    assert_eq!(v_ok["status"], "ok");
+    assert_eq!(v_ok["ok"], true);
+    assert_eq!(v_ok["issues"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn health_endpoint_ok_with_saved_chats_and_no_models_but_errors_when_configured_embedder_unreachable() {
+    // 1. No models configured at all (stripped roles file, no settings) + chats saved -> green ok.
+    let tmp_none = tempfile::tempdir().unwrap();
+    let roles_none = tmp_none.path().join("roles.toml");
+    std::fs::write(&roles_none, "[embedder]\nkind = \"embedding\"\nwidth = 4\n").unwrap();
+    let mut cfg_none = common::test_config(tmp_none.path());
+    cfg_none.roles_file = roles_none;
+    let app_none = service::build_parts_with_task_embedder(cfg_none, None, String::new(), None)
+        .await
+        .unwrap();
+    // Simulate saved chats on the store.
+    app_none.sessions.put(service::sessions::SessionRow {
+        session: "chat-saved-1".into(),
+        messages: 4,
+        ..Default::default()
+    });
+    app_none.sessions.put(service::sessions::SessionRow {
+        session: "chat-saved-2".into(),
+        messages: 6,
+        ..Default::default()
+    });
+    let base_none = serve(app_none).await;
+    let c_none = Client { base: base_none, http: reqwest::Client::new() };
+
+    let v_ok = c_none.expect("GET", "/health", None, 200).await;
+    assert_eq!(v_ok["status"], "ok", "{v_ok}");
+    assert_eq!(v_ok["ok"], true, "{v_ok}");
+    assert_eq!(v_ok["issues"].as_array().unwrap().len(), 0, "{v_ok}");
+
+    // 2. Embedder explicitly configured in settings to an unreachable loopback port -> red error (embedder_down).
+    let tmp_dead = tempfile::tempdir().unwrap();
+    let roles_dead = tmp_dead.path().join("roles.toml");
+    std::fs::write(&roles_dead, "[embedder]\nkind = \"embedding\"\nwidth = 4\n").unwrap();
+    std::fs::write(
+        tmp_dead.path().join("settings.json"),
+        serde_json::json!({
+            "rev": 1,
+            "values": {
+                "models.embedder": {
+                    "protocol": "embeddings",
+                    "url": "http://127.0.0.1:9599/v1/embeddings",
+                    "model": "stub",
+                    "key_env": "",
+                    "width": 4,
+                    "normalize": false
+                }
+            },
+            "changed": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cfg_dead = common::test_config(tmp_dead.path());
+    cfg_dead.roles_file = roles_dead;
+    let app_dead = service::build_parts_with_task_embedder(cfg_dead, None, String::new(), None)
+        .await
+        .unwrap();
+    app_dead.sessions.put(service::sessions::SessionRow {
+        session: "chat-saved-1".into(),
+        messages: 4,
+        ..Default::default()
+    });
+    let base_dead = serve(app_dead).await;
+    let c_dead = Client { base: base_dead, http: reqwest::Client::new() };
+
+    let v_err = c_dead.expect("GET", "/health", None, 200).await;
+    assert_eq!(v_err["status"], "error", "{v_err}");
+    assert_eq!(v_err["ok"], false, "{v_err}");
+    let issues = v_err["issues"].as_array().unwrap();
+    assert!(
+        issues.iter().any(|i| i["code"] == "embedder_down" && i["severity"] == "error"),
+        "expected embedder_down error, got {issues:?}"
+    );
+}
