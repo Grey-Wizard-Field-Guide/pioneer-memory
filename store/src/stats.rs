@@ -352,7 +352,11 @@ impl Store {
                 cfg.namespace,
                 self.session_stats_table()
             );
-            let r = reqwest::Client::new()
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|e| Error::Config(format!("catalog client: {e}")))?;
+            let r = http
                 .post(&url)
                 .header("x-api-key", format!("{}:{}", cfg.access_key, cfg.secret_key))
                 .json(&serde_json::json!({}))

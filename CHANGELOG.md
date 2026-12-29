@@ -4,6 +4,26 @@ This repository holds the memory: the services that save your chats, summarize t
 changes are in [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the
 Editor's in [pioneer-gateway](https://github.com/Grey-Wizard-Field-Guide/pioneer-gateway/blob/main/CHANGELOG.md).
 
+## 0.1.3
+
+### Changed
+
+- A backup stops when a model service's address appears to hold a password
+  or key, and names the setting. Keep keys in the secrets file instead.
+  Ordinary parts such as `?api-version=` are fine.
+
+### Fixed
+
+- A step of the hourly memory pass that got stuck held up every later pass,
+  so new chats were not summarized or added to search. Each step now has a
+  time limit. When a step runs out of time, it is stopped and later passes
+  run again.
+- One text that the embedding model refuses no longer keeps the other texts
+  in its group out of search.
+- Texts are sent to the embedding model in smaller groups.
+- A restore whose saved settings are damaged now stops before it writes
+  them to your memory's folder.
+
 ## 0.1.2
 
 ### Added

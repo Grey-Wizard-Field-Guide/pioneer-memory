@@ -200,7 +200,8 @@ impl StoreConfig {
         format!("s3://{}/lance", self.bucket)
     }
 
-    /// The five storage options the URI does not carry.
+    /// Storage options the URI does not carry, plus explicit HTTP/S3 timeout and idle-pool bounds
+    /// so stalled or stale keepalive sockets cannot wedge async table operations indefinitely.
     fn storage_options(&self) -> Vec<(String, String)> {
         vec![
             ("endpoint".to_string(), self.endpoint.clone()),
@@ -208,6 +209,10 @@ impl StoreConfig {
             ("aws_secret_access_key".to_string(), self.secret_key.clone()),
             ("region".to_string(), self.region.clone()),
             ("allow_http".to_string(), self.allow_http.to_string()),
+            ("timeout".to_string(), "60s".to_string()),
+            ("connect_timeout".to_string(), "10s".to_string()),
+            ("pool_idle_timeout".to_string(), "60s".to_string()),
+            ("client_retry_timeout".to_string(), "120".to_string()),
         ]
     }
 }
@@ -657,6 +662,10 @@ mod tests {
                 ("aws_secret_access_key".to_string(), "s".to_string()),
                 ("region".to_string(), "us-east-1".to_string()),
                 ("allow_http".to_string(), "true".to_string()),
+                ("timeout".to_string(), "60s".to_string()),
+                ("connect_timeout".to_string(), "10s".to_string()),
+                ("pool_idle_timeout".to_string(), "60s".to_string()),
+                ("client_retry_timeout".to_string(), "120".to_string()),
             ]
         );
     }

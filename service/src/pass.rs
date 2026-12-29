@@ -253,7 +253,7 @@ pub fn model_configured(settings: &crate::settings::Settings, key: &str) -> bool
 
 /// Extract the first step failure from a pass report, or `None` when every step succeeded.
 pub fn report_error(report: &Value) -> Option<String> {
-    for key in ["save", "flush", "vectorize_pre", "vectorize"] {
+    for key in ["save", "flush", "vectorize_pre", "vectorize", "reembed_drain"] {
         if let Some(err) = report.get(key).and_then(|v| v.get("error")).and_then(|e| e.as_str()) {
             if !err.is_empty() {
                 return Some(format!("{key}: {err}"));
@@ -391,6 +391,75 @@ pub fn append(app: &App, line: &Value) {
     }
 }
 
+/// Maximum wall time for one Stage 2 vectorize sweep inside a pass before aborting the step.
+pub const VECTORIZE_STEP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Maximum wall time for one Hot Buffer flush + version-cleanup step inside a pass or cleanup.
+pub const MAINTAIN_STEP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Maximum wall time for the distil subprocess inside a pass before killing and reaping it.
+pub const DISTIL_STEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Maximum wall time for a chunked bulk re-embed drain inside a pass.
+pub const DRAIN_REEMBED_STEP_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+/// Maximum wall time for on-demand index creation during a cleanup pass.
+pub const INDEX_STEP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+async fn run_step_timeout<T, F>(step: &str, timeout: Duration, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("{step} timed out after {}s", timeout.as_secs()))
+}
+
+async fn run_distil_command(
+    cwd: &Path,
+    argv: &[String],
+    port: u16,
+    memory_builder: &str,
+    state_dir: &Path,
+    timeout: Duration,
+) -> Value {
+    let t = Instant::now();
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .env("CYCLE_BASE", format!("http://127.0.0.1:{port}"))
+        .env("DT_STORE_SERVICE", format!("http://127.0.0.1:{port}"))
+        .env("DT_MEMORY_BUILDER", memory_builder)
+        .env("STATE_DIR", state_dir)
+        .kill_on_drop(true);
+    // Run distil in its own process group so timeout termination kills wrapper grandchildren
+    // (such as Python spawned under `uv run`) instead of leaving an orphan writer behind.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return json!({ "error": format!("cannot start {}: {e}", argv[0]) }),
+    };
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(s)) => json!({ "exit": s.code(), "seconds": t.elapsed().as_secs() }),
+        Ok(Err(e)) => json!({ "error": format!("waiting for {}: {e}", argv[0]), "seconds": t.elapsed().as_secs() }),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                if pid > 0 {
+                    // SAFETY: `pid` is the live process-group leader created by `process_group(0)`
+                    // before `child.wait()` reaps it.
+                    unsafe {
+                        libc::killpg(pid as i32, libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            json!({
+                "error": format!("distil timed out after {}s", timeout.as_secs()),
+                "seconds": t.elapsed().as_secs(),
+            })
+        }
+    }
+}
+
 /// One on-demand cleanup pass: flush Hot Buffer, prune old versions, notify the worker,
 /// verify/build vector indexes, and run nightly catch-up queues when models are ready.
 pub async fn run_cleanup(app: &Arc<App>, run_night: bool) -> (Value, Option<String>) {
@@ -400,7 +469,13 @@ pub async fn run_cleanup(app: &Arc<App>, run_night: bool) -> (Value, Option<Stri
     steps.insert("kind".into(), json!("cleanup"));
     steps.insert("started".into(), json!(chrono::Utc::now().to_rfc3339()));
 
-    let saved = crate::maintain::maintain_with(app).await;
+    let saved = match run_step_timeout("save", MAINTAIN_STEP_TIMEOUT, crate::maintain::maintain_with(app)).await {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("cleanup :: {msg}");
+            Err(store::Error::Store(msg))
+        }
+    };
     if let Err(e) = &saved {
         first_err.get_or_insert_with(|| format!("save: {e}"));
     }
@@ -408,12 +483,17 @@ pub async fn run_cleanup(app: &Arc<App>, run_night: bool) -> (Value, Option<Stri
     steps.insert("save".into(), flush_step(&saved));
 
     if app.cfg.mem_resilience && app.vector_tables_ready() {
-        match crate::maintain::ensure_indexes_and_pin(app).await {
-            Ok(rep) => {
+        match run_step_timeout("indexes", INDEX_STEP_TIMEOUT, crate::maintain::ensure_indexes_and_pin(app)).await {
+            Ok(Ok(rep)) => {
                 steps.insert("indexes".into(), json!({ "created": rep.created }));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let msg = format!("indexes: {e}");
+                eprintln!("cleanup :: {msg}");
+                first_err.get_or_insert(msg.clone());
+                steps.insert("indexes".into(), json!({ "error": msg }));
+            }
+            Err(msg) => {
                 eprintln!("cleanup :: {msg}");
                 first_err.get_or_insert(msg.clone());
                 steps.insert("indexes".into(), json!({ "error": msg }));
@@ -439,7 +519,9 @@ fn flush_step(r: &Result<(store::FlushReport, crate::maintain::Aftermath), store
     }
 }
 
-/// One pass, in order; its record.
+/// One pass, in order; its record. Every step runs under a bounded timeout so a stalled storage,
+/// embedder, or subprocess call releases its locks and pass guard cleanly instead of wedging
+/// subsequent hourly passes.
 pub async fn run(app: &Arc<App>, distil: bool) -> Value {
     let t0 = Instant::now();
     let mut steps = serde_json::Map::new();
@@ -447,7 +529,17 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
 
     // 0. Stage 2 vector sweep before Step 1 flush when DT_FLAG_MEM_RESILIENCE=1
     if app.cfg.mem_resilience {
-        let pre = crate::vectorize::run_live(app).await;
+        let pre = match run_step_timeout("vectorize_pre", VECTORIZE_STEP_TIMEOUT, crate::vectorize::run_live(app)).await {
+            Ok(rep) => rep,
+            Err(msg) => {
+                eprintln!("pass :: {msg}");
+                crate::vectorize::SweepReport {
+                    label: app.cfg.embedding_type.clone(),
+                    error: Some(msg),
+                    ..Default::default()
+                }
+            }
+        };
         println!(
             "pass :: vectorize (pre-flush) [{}]: {} source_a, {} source_b in {} calls{}{}",
             pre.label,
@@ -461,7 +553,13 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
     }
 
     // 1. save, then tell the worker
-    let saved = crate::maintain::maintain_with(app).await;
+    let saved = match run_step_timeout("save", MAINTAIN_STEP_TIMEOUT, crate::maintain::maintain_with(app)).await {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("pass :: {msg}");
+            Err(store::Error::Store(msg))
+        }
+    };
     println!("pass :: save {}", if saved.is_ok() { "done" } else { "failed" });
     steps.insert("save".into(), flush_step(&saved));
 
@@ -470,20 +568,15 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
     if distil {
         match distil_command(&app.cfg.stages_file, &app.cfg.spike_dir) {
             Ok(Some((cwd, argv))) => {
-                let t = Instant::now();
-                let out = tokio::process::Command::new(&argv[0])
-                    .args(&argv[1..])
-                    .current_dir(&cwd)
-                    .env("CYCLE_BASE", format!("http://127.0.0.1:{}", app.cfg.port))
-                    .env("DT_STORE_SERVICE", format!("http://127.0.0.1:{}", app.cfg.port))
-                    .env("DT_MEMORY_BUILDER", &app.cfg.memory_builder)
-                    .env("STATE_DIR", &app.cfg.state_dir)
-                    .status()
-                    .await;
-                let line = match &out {
-                    Ok(s) => json!({ "exit": s.code(), "seconds": t.elapsed().as_secs() }),
-                    Err(e) => json!({ "error": format!("cannot start {}: {e}", argv[0]) }),
-                };
+                let line = run_distil_command(
+                    &cwd,
+                    &argv,
+                    app.cfg.port,
+                    &app.cfg.memory_builder,
+                    &app.cfg.state_dir,
+                    DISTIL_STEP_TIMEOUT,
+                )
+                .await;
                 println!("pass :: distil {line}");
                 steps.insert("distil".into(), line);
                 worked = true;
@@ -499,7 +592,17 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
         steps.insert("distil".into(), json!("off for this store (DT_PASS_DISTIL)"));
     }
     if app.cfg.mem_resilience {
-        let post = crate::vectorize::run_live(app).await;
+        let post = match run_step_timeout("vectorize", VECTORIZE_STEP_TIMEOUT, crate::vectorize::run_live(app)).await {
+            Ok(rep) => rep,
+            Err(msg) => {
+                eprintln!("pass :: {msg}");
+                crate::vectorize::SweepReport {
+                    label: app.cfg.embedding_type.clone(),
+                    error: Some(msg),
+                    ..Default::default()
+                }
+            }
+        };
         println!(
             "pass :: vectorize (post-distil) [{}]: {} source_a, {} source_b in {} calls{}{}",
             post.label,
@@ -549,7 +652,13 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
 
     // 3. flush, remove old versions, tell the worker: what the distil step wrote
     if worked {
-        let flushed = crate::maintain::maintain_with(app).await;
+        let flushed = match run_step_timeout("flush", MAINTAIN_STEP_TIMEOUT, crate::maintain::maintain_with(app)).await {
+            Ok(res) => res,
+            Err(msg) => {
+                eprintln!("pass :: {msg}");
+                Err(store::Error::Store(msg))
+            }
+        };
         steps.insert("flush".into(), flush_step(&flushed));
     } else {
         steps.insert("flush".into(), json!("nothing distilled since the save"));
@@ -557,8 +666,20 @@ pub async fn run(app: &Arc<App>, distil: bool) -> Value {
 
     // 4. If a customer model-switch re-embed job is still pending, drain it in chunked 8,192->flush cycles.
     if app.cfg.mem_resilience && !crate::reembed::pending(&app.cfg.state_dir).is_empty() {
-        let drain = crate::vectorize::drain_reembed_live(app).await;
-        if drain.cycles > 0 {
+        let drain = match run_step_timeout(
+            "reembed_drain",
+            DRAIN_REEMBED_STEP_TIMEOUT,
+            crate::vectorize::drain_reembed_live(app),
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(msg) => {
+                eprintln!("pass :: {msg}");
+                crate::vectorize::BulkDrainReport { error: Some(msg), ..Default::default() }
+            }
+        };
+        if drain.cycles > 0 || drain.error.is_some() {
             println!(
                 "pass :: bulk re-embed drain: {} cycles, {} embedded, finished={}{}",
                 drain.cycles,
@@ -679,5 +800,68 @@ mod tests {
             report_error(&json!({ "vectorize": { "error": "embedder down" } })),
             Some("vectorize: embedder down".into())
         );
+        assert_eq!(
+            report_error(&json!({ "reembed_drain": { "error": "reembed_drain timed out after 2700s" } })),
+            Some("reembed_drain: reembed_drain timed out after 2700s".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn run_step_timeout_drops_hung_future_and_releases_guards() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagGuard(Arc<AtomicBool>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let held = Arc::new(AtomicBool::new(false));
+        let held_inner = held.clone();
+        let res = run_step_timeout("vectorize_pre", Duration::from_millis(30), async move {
+            held_inner.store(true, Ordering::SeqCst);
+            let _g = FlagGuard(held_inner);
+            std::future::pending::<()>().await;
+        })
+        .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("vectorize_pre timed out"));
+        assert!(!held.load(Ordering::SeqCst), "dropping timed-out step future must release RAII guards");
+    }
+
+    #[tokio::test]
+    async fn run_distil_command_kills_and_reaps_hung_subprocess_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        let out = run_distil_command(
+            dir.path(),
+            &argv,
+            8111,
+            "http://127.0.0.1:8121",
+            dir.path(),
+            Duration::from_millis(250),
+        )
+        .await;
+        let err = out["error"].as_str().expect("timed-out distil must record an error");
+        assert!(err.contains("distil timed out"), "unexpected error: {err}");
+        #[cfg(unix)]
+        {
+            let raw = std::fs::read_to_string(&pid_file).expect("grandchild pid should be recorded before timeout");
+            let gpid: i32 = raw.trim().parse().expect("valid grandchild pid");
+            // Give the kernel a brief window to complete SIGKILL teardown on the process group.
+            let mut alive = true;
+            for _ in 0..20 {
+                if unsafe { libc::kill(gpid, 0) } != 0 {
+                    alive = false;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(!alive, "grandchild pid {gpid} must be terminated when distil times out");
+        }
     }
 }

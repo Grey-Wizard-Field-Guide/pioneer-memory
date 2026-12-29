@@ -31,6 +31,22 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Texts embedded per HTTP call.
 pub const BATCH: usize = 16;
 
+/// Soft character budget per embedder HTTP call. Batches split before exceeding this total
+/// character count while always allowing at least one item per batch, keeping multi-item
+/// requests comfortably inside local model context windows.
+pub const BATCH_MAX_CHARS: usize = 12_000;
+
+/// Maximum consecutive single-item `HTTP 400`/`413`/`422` rejections allowed when zero items
+/// have succeeded in the sweep. Prevents a misconfigured embedder (wrong model name or request
+/// schema) from causing a bisection call storm across the entire backlog.
+pub const MAX_CONSECUTIVE_POISON_WITHOUT_SUCCESS: u64 = 3;
+
+/// Maximum wall time for a single store read/write operation inside a vectorize sweep.
+pub const STORE_OP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum wall time waiting to acquire the single-writer commit lock inside a vectorize sweep.
+pub const COMMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Embedded Source-B rows accumulated before a single `hot_buffer` `write_instances()` commit.
 /// Batching 512 rows per append (instead of 16) cuts staging version/fragment churn 32x during
 /// model-switch bulk re-embedding while keeping `ONE_AT_A_TIME` lock holds strictly brief.
@@ -65,6 +81,7 @@ pub struct SweepReport {
     pub calls: u64,
     pub skipped_malformed: u64,
     pub skipped_raced: u64,
+    pub skipped_poison: u64,
     pub reembed_marked: u64,
     pub reembed_finished: bool,
     pub busy: bool,
@@ -150,7 +167,48 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-/// Call `embed_job` with up to 4 tries and exponential backoff.
+/// Deterministic client-side request rejection (`HTTP 400`/`413`/`422`) that retrying the exact
+/// same batch unchanged will not fix — used to trigger immediate binary split and poison isolation.
+fn is_client_bad_request_error(err: &str) -> bool {
+    err.contains("HTTP 400") || err.contains("HTTP 413") || err.contains("HTTP 422")
+}
+
+/// Partition `items` in order into slices bounded by both `max_items` and `max_chars`.
+/// Always includes at least one item per slice even when a single item exceeds `max_chars`.
+pub fn plan_char_budget_batches<'a, T, F>(
+    items: &'a [T],
+    max_items: usize,
+    max_chars: usize,
+    text_len: F,
+) -> Vec<&'a [T]>
+where
+    F: Fn(&T) -> usize,
+{
+    let max_items = max_items.max(1);
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    let mut chars = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let len = text_len(item);
+        if count > 0 && (count >= max_items || chars.saturating_add(len) > max_chars) {
+            batches.push(&items[start..idx]);
+            start = idx;
+            count = 0;
+            chars = 0;
+        }
+        count += 1;
+        chars = chars.saturating_add(len);
+    }
+    if start < items.len() {
+        batches.push(&items[start..]);
+    }
+    batches
+}
+
+/// Call `embed_job` with up to 4 tries and exponential backoff on transient failures.
+/// Deterministic client request rejections (`HTTP 400`/`413`/`422`) return immediately without
+/// burning retries so the caller can split the batch and isolate any poison item.
 async fn embed_with_backoff(
     embedder: &dyn Embedder,
     texts: Vec<String>,
@@ -167,6 +225,9 @@ async fn embed_with_backoff(
                 last_err = format!("asked for {} vectors, the embedder answered {}", texts.len(), vs.len());
             }
             Err(e) => {
+                if is_client_bad_request_error(&e) {
+                    return Err((e, calls));
+                }
                 last_err = e;
             }
         }
@@ -175,6 +236,110 @@ async fn embed_with_backoff(
         }
     }
     Err((last_err, calls))
+}
+
+struct ResilientEmbedOutcome {
+    succeeded: Vec<(usize, Vec<f32>)>,
+    poison: Vec<(usize, String)>,
+    fatal_error: Option<String>,
+}
+
+/// Embed `items` as a batch; if the embedder rejects a multi-item batch with `HTTP 400`/`413`/`422`,
+/// iteratively bisect down to single items so healthy siblings succeed and only a single bad item
+/// is isolated. Aborts early with a configuration error if `MAX_CONSECUTIVE_POISON_WITHOUT_SUCCESS`
+/// single items are rejected in a row with zero successes in the sweep.
+#[allow(clippy::too_many_arguments)]
+async fn embed_batch_resilient<T, FText, FId>(
+    embedder: &dyn Embedder,
+    items: &[T],
+    text_of: FText,
+    id_of: FId,
+    backoff: &[Duration],
+    cap: Option<u64>,
+    calls_used: &mut u64,
+    had_any_success: &mut bool,
+    consecutive_poison: &mut u64,
+) -> ResilientEmbedOutcome
+where
+    FText: Fn(&T) -> &str,
+    FId: Fn(&T) -> &str,
+{
+    let mut out = ResilientEmbedOutcome {
+        succeeded: Vec::with_capacity(items.len()),
+        poison: Vec::new(),
+        fatal_error: None,
+    };
+    if items.is_empty() {
+        return out;
+    }
+    let mut stack: Vec<(usize, usize)> = vec![(0, items.len())];
+    while let Some((lo, hi)) = stack.pop() {
+        if cap.is_some_and(|c| *calls_used >= c) {
+            break;
+        }
+        let slice = &items[lo..hi];
+        let texts: Vec<String> = slice.iter().map(|it| text_of(it).to_string()).collect();
+        match embed_with_backoff(embedder, texts, backoff).await {
+            Ok((vs, used)) => {
+                *calls_used += used;
+                *had_any_success = true;
+                *consecutive_poison = 0;
+                for (offset, v) in vs.into_iter().enumerate() {
+                    out.succeeded.push((lo + offset, v));
+                }
+            }
+            Err((e, used)) => {
+                *calls_used += used;
+                if is_client_bad_request_error(&e) {
+                    if slice.len() > 1 {
+                        let mid = lo + slice.len() / 2;
+                        // Push right first so left half runs first, preserving deterministic order.
+                        stack.push((mid, hi));
+                        stack.push((lo, mid));
+                    } else {
+                        eprintln!(
+                            "vectorize :: isolating poison item {} after client error: {e}",
+                            id_of(&items[lo])
+                        );
+                        out.poison.push((lo, e.clone()));
+                        *consecutive_poison += 1;
+                        if !*had_any_success && *consecutive_poison >= MAX_CONSECUTIVE_POISON_WITHOUT_SUCCESS {
+                            // Distinguish a broken model configuration from three consecutive bad/oversized
+                            // items at the head of the queue using one tiny fixed probe call.
+                            *calls_used += 1;
+                            match embedder.embed_job(vec!["ping".to_string()]).await {
+                                Ok(vs) if vs.len() == 1 => {
+                                    *had_any_success = true;
+                                    *consecutive_poison = 0;
+                                }
+                                _ => {
+                                    out.fatal_error = Some(format!(
+                                        "embedder rejected {} consecutive single items with zero successes (check model configuration): {e}",
+                                        *consecutive_poison
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    out.fatal_error = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn store_op_timeout<T, F>(op: &str, timeout: Duration, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(format!("{op} timed out after {}s", timeout.as_secs())),
+    }
 }
 
 struct SourceAItem {
@@ -317,9 +482,38 @@ pub async fn run_sweep(
     commit_lock: &tokio::sync::Mutex<()>,
     backoff: &[Duration],
 ) -> SweepReport {
+    run_sweep_with_timeouts(
+        state_dir,
+        store,
+        embedder,
+        primary_label,
+        setup,
+        cap,
+        commit_lock,
+        backoff,
+        STORE_OP_TIMEOUT,
+        COMMIT_LOCK_TIMEOUT,
+    )
+    .await
+}
+
+/// Core Stage 2 sweeper with explicit per-operation store and commit-lock timeouts.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sweep_with_timeouts(
+    state_dir: &Path,
+    store: &dyn VectorizeStore,
+    embedder: &dyn Embedder,
+    primary_label: &str,
+    setup: &str,
+    cap: Option<u64>,
+    commit_lock: &tokio::sync::Mutex<()>,
+    backoff: &[Duration],
+    store_timeout: Duration,
+    lock_timeout: Duration,
+) -> SweepReport {
     let mut report = SweepReport { label: primary_label.to_string(), ..Default::default() };
 
-    let all_rows = match store.all_buffer_rows().await {
+    let all_rows = match store_op_timeout("reading hot_buffer", store_timeout, store.all_buffer_rows()).await {
         Ok(r) => r,
         Err(e) => {
             report.error = Some(format!("reading hot_buffer: {e}"));
@@ -394,125 +588,173 @@ pub async fn run_sweep(
     // Deterministic order by source_row_id (oldest first).
     source_a.sort_by(|a, b| a.source_row_id.cmp(&b.source_row_id));
 
-    // ---- Source A: embed unvectorized Hot Buffer rows in BATCH=16 ----
-    for chunk in source_a.chunks(BATCH) {
+    // ---- Source A: embed unvectorized Hot Buffer rows within BATCH & BATCH_MAX_CHARS ----
+    let mut had_any_success = false;
+    let mut consecutive_poison = 0u64;
+    let mut last_poison_err: Option<String> = None;
+    for chunk in plan_char_budget_batches(&source_a, BATCH, BATCH_MAX_CHARS, |it| it.instance.node.text.len()) {
         if cap.is_some_and(|c| report.calls >= c) {
             break;
         }
-        let texts: Vec<String> = chunk.iter().map(|it| it.instance.node.text.clone()).collect();
-        let vecs = match embed_with_backoff(embedder, texts, backoff).await {
-            Ok((vs, used)) => {
-                report.calls += used;
-                vs
-            }
-            Err((e, used)) => {
-                report.calls += used;
-                report.error = Some(e);
-                return report;
-            }
-        };
-
-        let mut batch_vecs: HashMap<String, Vec<f32>> = HashMap::with_capacity(chunk.len());
-        for (it, v) in chunk.iter().zip(vecs.iter()) {
-            batch_vecs.insert(it.node_id.clone(), v.clone());
-        }
-
-        // Gather partner endpoints for `next` / `parent_of` edge central scoring.
-        let mut partner_ids: Vec<String> = Vec::new();
-        for it in chunk {
-            for e in &it.instance.edges {
-                if e.relation == "next" || e.relation == "parent_of" {
-                    if !batch_vecs.contains_key(&e.src) {
-                        partner_ids.push(e.src.clone());
-                    }
-                    if !batch_vecs.contains_key(&e.dst) {
-                        partner_ids.push(e.dst.clone());
-                    }
-                }
+        let outcome = embed_batch_resilient(
+            embedder,
+            chunk,
+            |it| it.instance.node.text.as_str(),
+            |it| it.node_id.as_str(),
+            backoff,
+            cap,
+            &mut report.calls,
+            &mut had_any_success,
+            &mut consecutive_poison,
+        )
+        .await;
+        if !outcome.poison.is_empty() {
+            report.skipped_poison += outcome.poison.len() as u64;
+            if let Some((_, err)) = outcome.poison.last() {
+                last_poison_err = Some(err.clone());
             }
         }
-        partner_ids.sort();
-        partner_ids.dedup();
-        let mut partner_vecs: HashMap<String, Vec<f32>> = HashMap::new();
-        if !partner_ids.is_empty() {
-            if let Ok(recs) = store.live_vectors(&partner_ids).await {
-                for r in recs {
-                    if let Some(emb) = r.vectors.get(primary_label) {
-                        if emb.status == VectorStatus::Current {
-                            partner_vecs.insert(r.node_id, emb.vector.clone());
+        if !outcome.succeeded.is_empty() {
+            let mut batch_vecs: HashMap<String, Vec<f32>> = HashMap::with_capacity(outcome.succeeded.len());
+            for (idx, v) in &outcome.succeeded {
+                batch_vecs.insert(chunk[*idx].node_id.clone(), v.clone());
+            }
+
+            // Gather partner endpoints for `next` / `parent_of` edge central scoring.
+            let mut partner_ids: Vec<String> = Vec::new();
+            for (idx, _) in &outcome.succeeded {
+                for e in &chunk[*idx].instance.edges {
+                    if e.relation == "next" || e.relation == "parent_of" {
+                        if !batch_vecs.contains_key(&e.src) {
+                            partner_ids.push(e.src.clone());
+                        }
+                        if !batch_vecs.contains_key(&e.dst) {
+                            partner_ids.push(e.dst.clone());
                         }
                     }
                 }
             }
-        }
-
-        // Build ready=true instances with primary vector and central cosine scores.
-        let mut prepared: Vec<(&SourceAItem, Instance)> = Vec::with_capacity(chunk.len());
-        for (it, v) in chunk.iter().zip(vecs.into_iter()) {
-            let mut inst = it.instance.clone();
-            inst.vectors.insert(
-                primary_label.to_string(),
-                Embedding {
-                    vector: v,
-                    setup: Some(setup.to_string()),
-                    status: VectorStatus::Current,
-                },
-            );
-            for edge in &mut inst.edges {
-                if edge.relation == "next" || edge.relation == "parent_of" {
-                    let vs = batch_vecs.get(&edge.src).or_else(|| partner_vecs.get(&edge.src));
-                    let vd = batch_vecs.get(&edge.dst).or_else(|| partner_vecs.get(&edge.dst));
-                    edge.central = match (vs, vd) {
-                        (Some(a), Some(b)) => cosine(a, b),
-                        _ => 0.0,
-                    };
-                }
-            }
-            inst.ready = true;
-            inst.reason = None;
-            prepared.push((it, inst));
-        }
-
-        // Compare-and-skip commit strictly under commit_lock (NEVER held during HTTP embed calls).
-        let node_ids: Vec<String> = prepared.iter().map(|(it, _)| it.node_id.clone()).collect();
-        let _guard = commit_lock.lock().await;
-        let fresh_rows = match store.buffer_rows_for(&node_ids).await {
-            Ok(r) => r,
-            Err(e) => {
-                report.error = Some(format!("pre-commit buffer re-read: {e}"));
-                return report;
-            }
-        };
-        let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
-        for r in &fresh_rows {
-            latest_by_node
-                .entry(r.node_id.clone())
-                .and_modify(|cur| {
-                    if r.id > *cur {
-                        *cur = r.id.clone();
+            partner_ids.sort();
+            partner_ids.dedup();
+            let mut partner_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+            if !partner_ids.is_empty() {
+                match store_op_timeout("live_vectors", store_timeout, store.live_vectors(&partner_ids)).await {
+                    Ok(recs) => {
+                        for r in recs {
+                            if let Some(emb) = r.vectors.get(primary_label) {
+                                if emb.status == VectorStatus::Current {
+                                    partner_vecs.insert(r.node_id, emb.vector.clone());
+                                }
+                            }
+                        }
                     }
-                })
-                .or_insert_with(|| r.id.clone());
-        }
-        let mut to_write: Vec<Instance> = Vec::with_capacity(prepared.len());
-        for (it, inst) in prepared {
-            if latest_by_node.get(&it.node_id) == Some(&it.source_row_id) {
-                to_write.push(inst);
-            } else {
-                report.skipped_raced += 1;
-            }
-        }
-        if !to_write.is_empty() {
-            match store.write_instances(&to_write).await {
-                Ok(_) => {
-                    report.source_a_embedded += to_write.len() as u64;
+                    Err(e) => {
+                        eprintln!("vectorize :: partner live_vectors lookup failed ({e}); continuing with central=0.0");
+                    }
                 }
-                Err(e) => {
-                    report.error = Some(format!("writing vectorized Source A rows: {e}"));
+            }
+
+            // Build ready=true instances with primary vector and central cosine scores.
+            let mut prepared: Vec<(&SourceAItem, Instance)> = Vec::with_capacity(outcome.succeeded.len());
+            for (idx, v) in outcome.succeeded {
+                let it = &chunk[idx];
+                let mut inst = it.instance.clone();
+                inst.vectors.insert(
+                    primary_label.to_string(),
+                    Embedding {
+                        vector: v,
+                        setup: Some(setup.to_string()),
+                        status: VectorStatus::Current,
+                    },
+                );
+                for edge in &mut inst.edges {
+                    if edge.relation == "next" || edge.relation == "parent_of" {
+                        let vs = batch_vecs.get(&edge.src).or_else(|| partner_vecs.get(&edge.src));
+                        let vd = batch_vecs.get(&edge.dst).or_else(|| partner_vecs.get(&edge.dst));
+                        edge.central = match (vs, vd) {
+                            (Some(a), Some(b)) => cosine(a, b),
+                            _ => 0.0,
+                        };
+                    }
+                }
+                inst.ready = true;
+                inst.reason = None;
+                prepared.push((it, inst));
+            }
+
+            // Compare-and-skip commit strictly under commit_lock (NEVER held during HTTP embed calls).
+            let node_ids: Vec<String> = prepared.iter().map(|(it, _)| it.node_id.clone()).collect();
+            let _guard = match tokio::time::timeout(lock_timeout, commit_lock.lock()).await {
+                Ok(g) => g,
+                Err(_) => {
+                    report.error = Some(format!(
+                        "waiting for commit_lock timed out after {}s",
+                        lock_timeout.as_secs()
+                    ));
                     return report;
                 }
+            };
+            let fresh_rows = match store_op_timeout(
+                "pre-commit buffer re-read",
+                store_timeout,
+                store.buffer_rows_for(&node_ids),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    report.error = Some(format!("pre-commit buffer re-read: {e}"));
+                    return report;
+                }
+            };
+            let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
+            for r in &fresh_rows {
+                latest_by_node
+                    .entry(r.node_id.clone())
+                    .and_modify(|cur| {
+                        if r.id > *cur {
+                            *cur = r.id.clone();
+                        }
+                    })
+                    .or_insert_with(|| r.id.clone());
+            }
+            let mut to_write: Vec<Instance> = Vec::with_capacity(prepared.len());
+            for (it, inst) in prepared {
+                if latest_by_node.get(&it.node_id) == Some(&it.source_row_id) {
+                    to_write.push(inst);
+                } else {
+                    report.skipped_raced += 1;
+                }
+            }
+            if !to_write.is_empty() {
+                match store_op_timeout(
+                    "writing vectorized Source A rows",
+                    store_timeout,
+                    store.write_instances(&to_write),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        report.source_a_embedded += to_write.len() as u64;
+                    }
+                    Err(e) => {
+                        report.error = Some(format!("writing vectorized Source A rows: {e}"));
+                        return report;
+                    }
+                }
             }
         }
+        if let Some(fatal) = outcome.fatal_error {
+            report.error = Some(fatal);
+            return report;
+        }
+    }
+    if report.source_a_embedded == 0 && report.skipped_poison > 0 && report.error.is_none() {
+        report.error = Some(format!(
+            "all {} Source A item(s) rejected by embedder ({})",
+            report.skipped_poison,
+            last_poison_err.unwrap_or_else(|| "client error".into())
+        ));
     }
 
     // ---- Source B: pending reembed.json job for primary_label ----
@@ -526,7 +768,7 @@ pub async fn run_sweep(
         return report;
     }
 
-    match store.mark_not_current(primary_label, &job.setup).await {
+    match store_op_timeout("mark_not_current", store_timeout, store.mark_not_current(primary_label, &job.setup)).await {
         Ok(n) => report.reembed_marked = n,
         Err(e) => {
             report.error = Some(format!("mark_not_current: {e}"));
@@ -535,6 +777,8 @@ pub async fn run_sweep(
     }
 
     let mut session_done = 0u64;
+    let mut source_b_poison = 0u64;
+    let mut last_poison_err_b: Option<String> = None;
     loop {
         if cap.is_some_and(|c| report.calls >= c) {
             break;
@@ -552,7 +796,13 @@ pub async fn run_sweep(
         }
         // Fetch enough stale rows to skip any already waiting in hot_buffer (no 512-node clamp).
         let fetch_limit = room.saturating_add(already_vectorized_in_buffer.len());
-        let stale = match store.not_current_vectors(primary_label, fetch_limit).await {
+        let stale = match store_op_timeout(
+            "not_current_vectors",
+            store_timeout,
+            store.not_current_vectors(primary_label, fetch_limit),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(e) => {
                 report.error = Some(format!("not_current_vectors: {e}"));
@@ -574,7 +824,13 @@ pub async fn run_sweep(
             break;
         }
         let wanted_ids: Vec<String> = filtered.iter().map(|s| s.node_id.clone()).collect();
-        let live_nodes = match store.live_nodes(&wanted_ids).await {
+        let live_nodes = match store_op_timeout(
+            "live_nodes for Source B",
+            store_timeout,
+            store.live_nodes(&wanted_ids),
+        )
+        .await
+        {
             Ok(ns) => ns,
             Err(e) => {
                 report.error = Some(format!("live_nodes for Source B: {e}"));
@@ -601,26 +857,39 @@ pub async fn run_sweep(
         let mut progressed = false;
         let mut pending_commit: Vec<(&SourceBItem, Instance)> = Vec::with_capacity(SOURCE_B_COMMIT_BATCH);
 
-        let chunks: Vec<&[SourceBItem]> = source_b.chunks(BATCH).collect();
+        let chunks: Vec<&[SourceBItem]> =
+            plan_char_budget_batches(&source_b, BATCH, BATCH_MAX_CHARS, |it| it.node.text.len());
         let total_chunks = chunks.len();
         for (idx, chunk) in chunks.into_iter().enumerate() {
             if cap.is_some_and(|c| report.calls >= c) {
                 break;
             }
-            let texts: Vec<String> = chunk.iter().map(|it| it.node.text.clone()).collect();
-            let vecs = match embed_with_backoff(embedder, texts, backoff).await {
-                Ok((vs, used)) => {
-                    report.calls += used;
-                    vs
+            let outcome = embed_batch_resilient(
+                embedder,
+                chunk,
+                |it| it.node.text.as_str(),
+                |it| it.node_id.as_str(),
+                backoff,
+                cap,
+                &mut report.calls,
+                &mut had_any_success,
+                &mut consecutive_poison,
+            )
+            .await;
+            if !outcome.poison.is_empty() {
+                let n = outcome.poison.len() as u64;
+                report.skipped_poison += n;
+                source_b_poison += n;
+                if let Some((_, err)) = outcome.poison.last() {
+                    last_poison_err_b = Some(err.clone());
                 }
-                Err((e, used)) => {
-                    report.calls += used;
-                    report.error = Some(e);
-                    break;
+                for (pidx, _) in &outcome.poison {
+                    already_vectorized_in_buffer.insert(chunk[*pidx].node_id.clone());
                 }
-            };
+            }
 
-            for (it, v) in chunk.iter().zip(vecs.into_iter()) {
+            for (sidx, v) in outcome.succeeded {
+                let it = &chunk[sidx];
                 let mut vectors = BTreeMap::new();
                 vectors.insert(
                     primary_label.to_string(),
@@ -648,13 +917,32 @@ pub async fn run_sweep(
                 };
                 pending_commit.push((it, inst));
             }
+            if let Some(fatal) = outcome.fatal_error {
+                report.error = Some(fatal);
+                break;
+            }
 
             let is_last = idx + 1 == total_chunks || cap.is_some_and(|c| report.calls >= c);
-            if pending_commit.len() >= SOURCE_B_COMMIT_BATCH || is_last {
+            if pending_commit.len() >= SOURCE_B_COMMIT_BATCH || (is_last && !pending_commit.is_empty()) {
                 let batch_to_commit = std::mem::take(&mut pending_commit);
                 let node_ids: Vec<String> = batch_to_commit.iter().map(|(it, _)| it.node_id.clone()).collect();
-                let _guard = commit_lock.lock().await;
-                let fresh_rows = match store.buffer_rows_for(&node_ids).await {
+                let _guard = match tokio::time::timeout(lock_timeout, commit_lock.lock()).await {
+                    Ok(g) => g,
+                    Err(_) => {
+                        report.error = Some(format!(
+                            "waiting for commit_lock (Source B) timed out after {}s",
+                            lock_timeout.as_secs()
+                        ));
+                        break;
+                    }
+                };
+                let fresh_rows = match store_op_timeout(
+                    "pre-commit buffer re-read (Source B)",
+                    store_timeout,
+                    store.buffer_rows_for(&node_ids),
+                )
+                .await
+                {
                     Ok(r) => r,
                     Err(e) => {
                         report.error = Some(format!("pre-commit buffer re-read (Source B): {e}"));
@@ -688,7 +976,13 @@ pub async fn run_sweep(
                     }
                 }
                 if !to_write.is_empty() {
-                    match store.write_instances(&to_write).await {
+                    match store_op_timeout(
+                        "writing vectorized Source B rows",
+                        store_timeout,
+                        store.write_instances(&to_write),
+                    )
+                    .await
+                    {
                         Ok(_) => {
                             let n = to_write.len() as u64;
                             report.source_b_embedded += n;
@@ -707,45 +1001,58 @@ pub async fn run_sweep(
         if !pending_commit.is_empty() {
             let batch_to_commit = std::mem::take(&mut pending_commit);
             let node_ids: Vec<String> = batch_to_commit.iter().map(|(it, _)| it.node_id.clone()).collect();
-            let _guard = commit_lock.lock().await;
-            if let Ok(fresh_rows) = store.buffer_rows_for(&node_ids).await {
-                let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
-                for r in &fresh_rows {
-                    latest_by_node
-                        .entry(r.node_id.clone())
-                        .and_modify(|cur| {
-                            if r.id > *cur {
-                                *cur = r.id.clone();
-                            }
-                        })
-                        .or_insert_with(|| r.id.clone());
-                }
-                let mut to_write: Vec<Instance> = Vec::with_capacity(batch_to_commit.len());
-                for (it, inst) in batch_to_commit {
-                    let raced = match (latest_by_node.get(&it.node_id), &it.snapshot_max_id) {
-                        (None, None) => false,
-                        (Some(cur), Some(snap)) => cur > snap,
-                        (Some(_), None) => true,
-                        (None, Some(_)) => false,
-                    };
-                    if raced {
-                        report.skipped_raced += 1;
-                    } else {
-                        already_vectorized_in_buffer.insert(it.node_id.clone());
-                        to_write.push(inst);
+            if let Ok(_guard) = tokio::time::timeout(lock_timeout, commit_lock.lock()).await {
+                if let Ok(fresh_rows) = store_op_timeout(
+                    "pre-commit buffer re-read (Source B tail)",
+                    store_timeout,
+                    store.buffer_rows_for(&node_ids),
+                )
+                .await
+                {
+                    let mut latest_by_node: HashMap<String, InstanceId> = HashMap::new();
+                    for r in &fresh_rows {
+                        latest_by_node
+                            .entry(r.node_id.clone())
+                            .and_modify(|cur| {
+                                if r.id > *cur {
+                                    *cur = r.id.clone();
+                                }
+                            })
+                            .or_insert_with(|| r.id.clone());
                     }
-                }
-                if !to_write.is_empty() {
-                    match store.write_instances(&to_write).await {
-                        Ok(_) => {
-                            let n = to_write.len() as u64;
-                            report.source_b_embedded += n;
-                            session_done += n;
-                            progressed = true;
+                    let mut to_write: Vec<Instance> = Vec::with_capacity(batch_to_commit.len());
+                    for (it, inst) in batch_to_commit {
+                        let raced = match (latest_by_node.get(&it.node_id), &it.snapshot_max_id) {
+                            (None, None) => false,
+                            (Some(cur), Some(snap)) => cur > snap,
+                            (Some(_), None) => true,
+                            (None, Some(_)) => false,
+                        };
+                        if raced {
+                            report.skipped_raced += 1;
+                        } else {
+                            already_vectorized_in_buffer.insert(it.node_id.clone());
+                            to_write.push(inst);
                         }
-                        Err(e) => {
-                            if report.error.is_none() {
-                                report.error = Some(format!("writing vectorized Source B rows: {e}"));
+                    }
+                    if !to_write.is_empty() {
+                        match store_op_timeout(
+                            "writing vectorized Source B rows",
+                            store_timeout,
+                            store.write_instances(&to_write),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let n = to_write.len() as u64;
+                                report.source_b_embedded += n;
+                                session_done += n;
+                                progressed = true;
+                            }
+                            Err(e) => {
+                                if report.error.is_none() {
+                                    report.error = Some(format!("writing vectorized Source B rows: {e}"));
+                                }
                             }
                         }
                     }
@@ -755,6 +1062,13 @@ pub async fn run_sweep(
         if report.error.is_some() || !progressed {
             break;
         }
+    }
+    if report.source_b_embedded == 0 && source_b_poison > 0 && report.error.is_none() {
+        report.error = Some(format!(
+            "all {} Source B item(s) rejected by embedder ({})",
+            source_b_poison,
+            last_poison_err_b.unwrap_or_else(|| "client error".into())
+        ));
     }
 
     let _ = if report.reembed_finished {
@@ -1285,5 +1599,272 @@ mod tests {
             3,
             "1,050 rows MUST batch into 3 hot_buffer commits (512 + 512 + 26), NOT 66"
         );
+    }
+
+    #[test]
+    fn plan_char_budget_batches_respects_count_and_chars_without_starving_large_items() {
+        let items = vec![4_000usize, 4_000, 4_000, 5_000, 15_000, 1_000, 1_000];
+        let batches = plan_char_budget_batches(&items, 16, 12_000, |&n| n);
+        assert_eq!(
+            batches,
+            vec![
+                &[4_000, 4_000, 4_000][..],
+                &[5_000][..],
+                &[15_000][..],
+                &[1_000, 1_000][..],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn source_a_bisects_http_400_and_isolates_single_poison_item() {
+        struct PoisonEmbedder;
+        impl Embedder for PoisonEmbedder {
+            fn embed(&self, texts: Vec<String>) -> BoxFut<'static, Result<Vec<Vec<f32>>, String>> {
+                Box::pin(async move {
+                    if texts.iter().any(|t| t.contains("POISON_PAYLOAD")) {
+                        return Err("http://127.0.0.1:8706/v1/embeddings: HTTP 400 input too large".into());
+                    }
+                    Ok(texts.iter().map(|_| vec![0.25, 0.75]).collect())
+                })
+            }
+            fn url(&self) -> String {
+                "poison-test".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FakeStore::default();
+        for i in 0..4usize {
+            let id = format!("block:b{i}");
+            let text = if i == 2 { "POISON_PAYLOAD".to_string() } else { format!("healthy text {i}") };
+            let mut inst = beat_instance(&id, i as i64, &text, vec![]);
+            inst.ready = false;
+            store.push_row(&format!("01a00000-0000-7000-8000-00000000000{i}"), &id, false, false, Some(inst));
+        }
+
+        let lock = tokio::sync::Mutex::new(());
+        let rep = run_sweep(dir.path(), &store, &PoisonEmbedder, "embedder", "s1", None, &lock, &[]).await;
+        assert_eq!(rep.error, None, "healthy siblings must succeed even when one item fails 400");
+        assert_eq!(rep.source_a_embedded, 3);
+        assert_eq!(rep.skipped_poison, 1);
+        let written_ids: Vec<String> = store.writes.lock().unwrap().iter().map(|w| w.node.id.clone()).collect();
+        assert_eq!(written_ids, vec!["block:b0", "block:b1", "block:b3"]);
+    }
+
+    #[tokio::test]
+    async fn source_a_commit_lock_and_store_write_timeouts_return_named_errors() {
+        struct HangingWriteStore(FakeStore);
+        impl VectorizeStore for HangingWriteStore {
+            fn all_buffer_rows(&self) -> BoxFut<'_, Result<Vec<BufferRow>, String>> {
+                self.0.all_buffer_rows()
+            }
+            fn buffer_rows_for(&self, node_ids: &[String]) -> BoxFut<'_, Result<Vec<BufferRow>, String>> {
+                self.0.buffer_rows_for(node_ids)
+            }
+            fn live_vectors(&self, node_ids: &[String]) -> BoxFut<'_, Result<Vec<store::VectorRecord>, String>> {
+                self.0.live_vectors(node_ids)
+            }
+            fn live_nodes(&self, node_ids: &[String]) -> BoxFut<'_, Result<Vec<store::LiveNode>, String>> {
+                self.0.live_nodes(node_ids)
+            }
+            fn mark_not_current(&self, label: &str, keep_setup: &str) -> BoxFut<'_, Result<u64, String>> {
+                self.0.mark_not_current(label, keep_setup)
+            }
+            fn not_current_vectors(&self, label: &str, limit: usize) -> BoxFut<'_, Result<Vec<store::StaleVector>, String>> {
+                self.0.not_current_vectors(label, limit)
+            }
+            fn write_instances(&self, _instances: &[Instance]) -> BoxFut<'_, Result<Vec<InstanceId>, String>> {
+                Box::pin(async move { std::future::pending().await })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = FakeStore::default();
+        let mut inst = beat_instance("block:hang", 0, "hello", vec![]);
+        inst.ready = false;
+        inner.push_row("01a00000-0000-7000-8000-000000000001", "block:hang", false, false, Some(inst));
+        let store = HangingWriteStore(inner);
+
+        let emb = CountingEmbedder {
+            calls: Arc::new(Mutex::new(0)),
+            lock_to_probe: None,
+            lock_was_free: Arc::new(AtomicBool::new(false)),
+            inject_race: None,
+        };
+
+        // 1. Held commit_lock times out cleanly instead of deadlocking forever.
+        let held_lock = tokio::sync::Mutex::new(());
+        let _held_guard = held_lock.lock().await;
+        let rep_lock = run_sweep_with_timeouts(
+            dir.path(),
+            &store,
+            &emb,
+            "embedder",
+            "s1",
+            None,
+            &held_lock,
+            &[],
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert!(
+            rep_lock.error.as_deref().unwrap_or("").contains("commit_lock timed out"),
+            "got: {:?}",
+            rep_lock.error
+        );
+        drop(_held_guard);
+
+        // 2. Hung write_instances times out cleanly and releases commit_lock.
+        let rep_write = run_sweep_with_timeouts(
+            dir.path(),
+            &store,
+            &emb,
+            "embedder",
+            "s1",
+            None,
+            &held_lock,
+            &[],
+            Duration::from_millis(40),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            rep_write.error.as_deref().unwrap_or("").contains("writing vectorized Source A rows timed out"),
+            "got: {:?}",
+            rep_write.error
+        );
+        assert!(held_lock.try_lock().is_ok(), "commit_lock must be released after write timeout");
+    }
+
+    #[tokio::test]
+    async fn source_a_aborts_early_when_every_item_returns_http_400() {
+        struct Always400Embedder;
+        impl Embedder for Always400Embedder {
+            fn embed(&self, _texts: Vec<String>) -> BoxFut<'static, Result<Vec<Vec<f32>>, String>> {
+                Box::pin(async move {
+                    Err("http://127.0.0.1:8706/v1/embeddings: HTTP 400 unknown model".into())
+                })
+            }
+            fn url(&self) -> String {
+                "always-400".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FakeStore::default();
+        for i in 0..16usize {
+            let id = format!("block:bad{i:02}");
+            let mut inst = beat_instance(&id, i as i64, &format!("row {i}"), vec![]);
+            inst.ready = false;
+            store.push_row(&format!("01a00000-0000-7000-8000-0000000000{i:02}"), &id, false, false, Some(inst));
+        }
+
+        let lock = tokio::sync::Mutex::new(());
+        let rep = run_sweep(dir.path(), &store, &Always400Embedder, "embedder", "s1", None, &lock, &[]).await;
+        assert_eq!(rep.source_a_embedded, 0);
+        assert_eq!(rep.skipped_poison, MAX_CONSECUTIVE_POISON_WITHOUT_SUCCESS);
+        assert!(
+            rep.calls < 12,
+            "circuit breaker must abort well before a 31-call storm (used {} calls)",
+            rep.calls
+        );
+        assert!(
+            rep.error.as_deref().unwrap_or("").contains("check model configuration"),
+            "unexpected error: {:?}",
+            rep.error
+        );
+    }
+
+    #[tokio::test]
+    async fn source_b_sets_error_when_all_items_rejected_by_embedder() {
+        struct RejectSingle400;
+        impl Embedder for RejectSingle400 {
+            fn embed(&self, _texts: Vec<String>) -> BoxFut<'static, Result<Vec<Vec<f32>>, String>> {
+                Box::pin(async move {
+                    Err("http://127.0.0.1:8706/v1/embeddings: HTTP 400 input too large".into())
+                })
+            }
+            fn url(&self) -> String {
+                "reject-b".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FakeStore::default();
+        reembed::enqueue(
+            dir.path(),
+            reembed::Job {
+                label: "embedder".into(),
+                setup: "s2".into(),
+                model: "m2".into(),
+                from_model: "m1".into(),
+                since: "2026-12-01T00:00:00Z".into(),
+                done: 0,
+            },
+        )
+        .unwrap();
+        let inst = beat_instance("block:only_poison", 0, "oversized body", vec![]);
+        store.live_nodes.lock().unwrap().push(LiveNode {
+            node: inst.node.clone(),
+            object_kind: inst.object_kind,
+            status: Status::Passing,
+            block: inst.block.clone(),
+            source: Source::Home,
+        });
+        store.stale.lock().unwrap().push(StaleVector {
+            node_id: "block:only_poison".into(),
+            category: "object".into(),
+            object_kind: Some(ObjectKind::Beat),
+            modality: Modality::Text,
+        });
+
+        let lock = tokio::sync::Mutex::new(());
+        let rep = run_sweep(dir.path(), &store, &RejectSingle400, "embedder", "s2", None, &lock, &[]).await;
+        assert_eq!(rep.source_b_embedded, 0);
+        assert!(!rep.reembed_finished);
+        assert_eq!(rep.skipped_poison, 1);
+        assert!(
+            rep.error.as_deref().unwrap_or("").contains("Source B item(s) rejected by embedder"),
+            "unexpected error: {:?}",
+            rep.error
+        );
+    }
+
+    #[tokio::test]
+    async fn source_a_continues_past_three_leading_poison_rows_when_model_probe_succeeds() {
+        struct OversizedOnlyEmbedder;
+        impl Embedder for OversizedOnlyEmbedder {
+            fn embed(&self, texts: Vec<String>) -> BoxFut<'static, Result<Vec<Vec<f32>>, String>> {
+                Box::pin(async move {
+                    if texts.iter().any(|t| t.contains("OVERSIZED")) {
+                        return Err("http://127.0.0.1:8706/v1/embeddings: HTTP 400 input too large".into());
+                    }
+                    Ok(texts.iter().map(|_| vec![0.5, 0.5]).collect())
+                })
+            }
+            fn url(&self) -> String {
+                "oversized-only".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FakeStore::default();
+        for i in 0..5usize {
+            let id = format!("block:row{i}");
+            let text = if i < 3 { format!("OVERSIZED payload {i}") } else { format!("healthy row {i}") };
+            let mut inst = beat_instance(&id, i as i64, &text, vec![]);
+            inst.ready = false;
+            store.push_row(&format!("01a00000-0000-7000-8000-00000000000{i}"), &id, false, false, Some(inst));
+        }
+
+        let lock = tokio::sync::Mutex::new(());
+        let rep = run_sweep(dir.path(), &store, &OversizedOnlyEmbedder, "embedder", "s1", None, &lock, &[]).await;
+        assert_eq!(rep.error, None, "healthy probe must allow remaining rows to embed cleanly");
+        assert_eq!(rep.skipped_poison, 3);
+        assert_eq!(rep.source_a_embedded, 2);
+        let written_ids: Vec<String> = store.writes.lock().unwrap().iter().map(|w| w.node.id.clone()).collect();
+        assert_eq!(written_ids, vec!["block:row3", "block:row4"]);
     }
 }

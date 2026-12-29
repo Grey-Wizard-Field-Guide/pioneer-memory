@@ -45,6 +45,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -2144,7 +2145,10 @@ def sanitize_restored_settings(
     if not settings_path.is_file() or settings_path.is_symlink():
         return {"dropped_keys": [], "kept_keys": []}
 
-    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("verification_failed", f"Restored settings.json is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise BackupError("verification_failed", "Restored settings.json is not a JSON object.")
 
@@ -2213,6 +2217,112 @@ def sanitize_restored_settings(
         f.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, settings_path)
     return {"dropped_keys": sorted(dropped.keys()), "kept_keys": sorted(kept.keys())}
+
+
+_SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
+    "key",
+    "token",
+    "secret",
+    "sig",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "credential",
+    "code",
+    "jwt",
+    "bearer",
+    "session",
+    "sas",
+)
+_OPAQUE_SECRET_VALUE_RE = re.compile(r"^[A-Za-z0-9_+/\-=]{32,}$")
+_MODEL_SETTING_URL_RE = re.compile(r"^models\.[A-Za-z0-9_.-]{1,64}\.url$")
+_URL_SECRET_REASONS: dict[str, str] = {
+    "url_userinfo": "embedded username or password",
+    "url_fragment": "URL fragment",
+    "url_credential_query": "credential-like query parameter",
+    "url_opaque_query_value": "long opaque query value",
+    "url_unnamed_query": "unnamed query parameter",
+    "malformed_url": "malformed URL",
+}
+
+
+def _classify_sensitive_query(query: str) -> str | None:
+    """Return a fixed reason code when a URL query string carries a credential-like parameter
+    name, an unnamed parameter, or a long opaque secret-like value (>=32 token chars)."""
+    for segment in query.split("&"):
+        if not segment:
+            continue
+        if "=" not in segment:
+            return "url_unnamed_query"
+        raw_name, raw_val = segment.split("=", 1)
+        norm_name = urllib.parse.unquote_plus(raw_name).strip().lower().replace("-", "").replace("_", "")
+        if not norm_name or any(sub in norm_name for sub in _SENSITIVE_QUERY_SUBSTRINGS):
+            return "url_credential_query"
+        decoded_val = urllib.parse.unquote_plus(raw_val).strip()
+        if _OPAQUE_SECRET_VALUE_RE.fullmatch(decoded_val):
+            return "url_opaque_query_value"
+    return None
+
+
+def _format_url_secret_error(url_secret_hits: list[str]) -> str:
+    """Build a plain-English secret_detected message naming only validated `models.<name>.url`
+    settings and fixed reason descriptions (never URLs or secret values)."""
+    details: list[str] = []
+    for hit in url_secret_hits:
+        parts = hit.split(":")
+        if len(parts) >= 3:
+            setting_url = parts[1]
+            reason_code = parts[2]
+            if _MODEL_SETTING_URL_RE.fullmatch(setting_url):
+                reason = _URL_SECRET_REASONS.get(reason_code, "credential-like URL")
+                entry = f"{setting_url} ({reason})"
+                if entry not in details:
+                    details.append(entry)
+    if details:
+        return (
+            "Backup stopped because model address setting(s) appear to contain credentials: "
+            f"{', '.join(sorted(details))}. Store API keys in an environment variable instead of the URL."
+        )
+    return ERROR_MESSAGES["secret_detected"]
+
+
+def scan_endpoint_urls_for_secrets(text: str, label: str) -> list[str]:
+    """Flag endpoint URLs in settings JSON that carry userinfo, fragments, malformed syntax,
+    credential-like query parameters, or long opaque query values while allowing benign
+    parameters such as `api-version`."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    url_entries: list[tuple[str, Any]] = []
+    values = data.get("values")
+    if isinstance(values, dict):
+        for key, val in values.items():
+            if isinstance(key, str) and key.startswith("models.") and isinstance(val, dict):
+                url_entries.append((f"{label}:{key}.url", val.get("url")))
+
+    hits: list[str] = []
+    for entry_label, raw_url in url_entries:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        try:
+            parsed = urllib.parse.urlsplit(raw_url.strip())
+        except ValueError:
+            hits.append(f"{entry_label}:malformed_url")
+            continue
+        if parsed.username is not None or parsed.password is not None:
+            hits.append(f"{entry_label}:url_userinfo")
+        elif parsed.fragment:
+            hits.append(f"{entry_label}:url_fragment")
+        elif parsed.query:
+            reason = _classify_sensitive_query(parsed.query)
+            if reason is not None:
+                hits.append(f"{entry_label}:{reason}")
+    return hits
 
 
 def _uuid7_str() -> str:
@@ -2740,6 +2850,7 @@ def cmd_create(a: argparse.Namespace) -> None:
                 _try_chmod(stage_dir / "RECOVERY.md", 0o600)
 
                 secret_hits: list[str] = []
+                url_secret_hits: list[str] = []
                 secret_hits.extend(scan_text_for_secrets(manifest_text, "MANIFEST.json"))
                 secret_hits.extend(scan_text_for_secrets(recovery_text, "RECOVERY.md"))
                 secret_hits.extend(scan_text_for_secrets(assets_manifest_text, "assets_manifest.json"))
@@ -2747,10 +2858,13 @@ def cmd_create(a: argparse.Namespace) -> None:
                     secret_hits.extend(scan_archive_names_for_secrets(stage_dir / "state.tar.zst"))
                     sf = state_dir_path / "settings.json" if state_dir_path is not None else None
                     if sf is not None and sf.is_file() and not sf.is_symlink():
-                        secret_hits.extend(
-                            scan_text_for_secrets(sf.read_text(encoding="utf-8", errors="replace"), "state/settings.json")
-                        )
+                        sf_text = sf.read_text(encoding="utf-8", errors="replace")
+                        secret_hits.extend(scan_text_for_secrets(sf_text, "state/settings.json"))
+                        url_secret_hits = scan_endpoint_urls_for_secrets(sf_text, "state/settings.json")
+                        secret_hits.extend(url_secret_hits)
                 if secret_hits:
+                    if url_secret_hits:
+                        raise BackupError("secret_detected", message=_format_url_secret_error(url_secret_hits))
                     raise BackupError("secret_detected")
 
                 write_sha256sums(stage_dir)
@@ -2915,11 +3029,23 @@ def cmd_restore(a: argparse.Namespace) -> None:
             if not state_root.is_dir():
                 subdirs = [p for p in extract_tmp.iterdir() if p.is_dir() and not p.is_symlink()]
                 state_root = subdirs[0] if len(subdirs) == 1 else extract_tmp
-            _restore_allowlisted_state_tree(state_root, rs_dir)
+            # Sanitize inside the staging extract directory BEFORE moving anything into rs_dir so a
+            # malformed snapshot can never leave unsanitized endpoints in the target state directory.
             settings_review = sanitize_restored_settings(
-                rs_dir / "settings.json",
+                state_root / "settings.json",
                 keep_endpoints=bool(a.keep_restored_endpoints),
             )
+            _restore_allowlisted_state_tree(state_root, rs_dir)
+            review_src = state_root / "restored-settings-review.json"
+            review_dst = rs_dir / "restored-settings-review.json"
+            has_withheld = bool(settings_review and settings_review.get("dropped_keys"))
+            if has_withheld and review_src.is_file() and not review_src.is_symlink():
+                if review_dst.exists() or review_dst.is_symlink():
+                    review_dst.unlink()
+                shutil.move(str(review_src), str(review_dst))
+                _try_chmod(review_dst, 0o600)
+            elif review_dst.exists() or review_dst.is_symlink():
+                review_dst.unlink()
 
         emit(
             "done",

@@ -819,5 +819,87 @@ def test_retention_keeps_distinct_calendar_days_and_all_of_today() -> None:
     assert len(kept_set) + len(deleted) == len(snaps)
 
 
+def test_sanitize_restored_settings_raises_verification_failed_on_corrupt_json(
+    tmp_path: pathlib.Path,
+) -> None:
+    bad_settings = tmp_path / "settings.json"
+    bad_settings.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(mb.BackupError) as exc_s:
+        mb.sanitize_restored_settings(bad_settings, keep_endpoints=False)
+    assert exc_s.value.code == "verification_failed"
+
+
+def test_scan_endpoint_urls_for_secrets_allows_non_secret_query_and_flags_credentials() -> None:
+    clean_settings = json.dumps(
+        {
+            "values": {
+                "models.embedder": {"url": "http://127.0.0.1:8706/v1/embeddings"},
+                "models.narrator": {
+                    "url": "https://myco.openai.azure.com/openai/deployments/embed/embeddings?api-version=2024-10-21"
+                },
+                "models.titler": {
+                    "url": "https://api.example/v1/embeddings?deployment=v3&model=qwen&dimensions=1024&version=2"
+                },
+            }
+        }
+    )
+    assert mb.scan_endpoint_urls_for_secrets(clean_settings, "state/settings.json") == []
+
+    userinfo_settings = json.dumps(
+        {"values": {"models.embedder": {"url": "https://user:pass@embed.example/v1/embeddings"}}}
+    )
+    hits_u = mb.scan_endpoint_urls_for_secrets(userinfo_settings, "state/settings.json")
+    assert hits_u == ["state/settings.json:models.embedder.url:url_userinfo"]
+
+    query_settings = json.dumps(
+        {
+            "values": {
+                "models.embedder": {
+                    "url": "https://api.example/v1/embeddings?api-version=2024-10-21&api_key=x"
+                },
+                "models.narrator": {"url": "https://api.example/v1/chat?sig=x"},
+                "models.titler": {"url": "https://api.example/v1/chat?code=x"},
+                "models.node_miner": {"url": "https://api.example/v1/chat?Ocp-Apim-Subscription-Key=sub123"},
+                "models.reranker": {"url": "https://api.example/v1/chat?%61pi_key=encoded"},
+                "models.classifier": {
+                    "url": "https://api.example/v1/chat?v=ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+                },
+                "models.extra": {"url": "https://api.example/v1/chat?baresecret"},
+            }
+        }
+    )
+    hits_q = mb.scan_endpoint_urls_for_secrets(query_settings, "state/settings.json")
+    assert hits_q == [
+        "state/settings.json:models.embedder.url:url_credential_query",
+        "state/settings.json:models.narrator.url:url_credential_query",
+        "state/settings.json:models.titler.url:url_credential_query",
+        "state/settings.json:models.node_miner.url:url_credential_query",
+        "state/settings.json:models.reranker.url:url_credential_query",
+        "state/settings.json:models.classifier.url:url_opaque_query_value",
+        "state/settings.json:models.extra.url:url_unnamed_query",
+    ]
+
+    msg = mb._format_url_secret_error(hits_q[:1])
+    assert "models.embedder.url" in msg
+    assert "credential-like query parameter" in msg
+    assert "api_key=x" not in msg
+    assert "api.example" not in msg
+
+    frag_and_bad = json.dumps(
+        {
+            "values": {
+                "models.embedder": {"url": "https://api.example/v1/embeddings#frag"},
+                "models.narrator": {"url": "http://[::1/bad"},
+            }
+        }
+    )
+    hits_fb = mb.scan_endpoint_urls_for_secrets(frag_and_bad, "state/settings.json")
+    assert hits_fb == [
+        "state/settings.json:models.embedder.url:url_fragment",
+        "state/settings.json:models.narrator.url:malformed_url",
+    ]
+
+
+
 
 
