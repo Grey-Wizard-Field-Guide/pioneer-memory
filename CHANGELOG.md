@@ -4,6 +4,10 @@ This repository holds the memory: the services that save your chats, summarize t
 changes are in [pioneer-engine](https://github.com/Grey-Wizard-Field-Guide/pioneer-engine/blob/main/CHANGELOG.md) and the
 Editor's in [pioneer-gateway](https://github.com/Grey-Wizard-Field-Guide/pioneer-gateway/blob/main/CHANGELOG.md).
 
+## 0.1.4
+
+Pioneer Engine 0.1.4 for Linux uses the same Memory programs and storage format as 0.1.3. The Gateway now gives agents read-only tools to search and read saved memory.
+
 ## 0.1.3
 
 ### Changed
